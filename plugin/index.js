@@ -64,9 +64,6 @@ export function apply(ctx, config) {
     return typeof next === 'function' ? next() : undefined
   })
 
-  // 加载标记：装好后立刻在屏上打一次 PLUGIN，用来确认模块真的被加载
-  post({ kind: 'say', text: 'PLUGIN ON', color: '00C8FF', dur: 6 })
-
   // 注册即生效；不持有其它资源
   ctx.effect?.(() => () => {}, 'agent-clock-bridge: no-op teardown')
 }

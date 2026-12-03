@@ -193,6 +193,27 @@ CLOCK_HOST=cyberclock.local CLOCK_FALLBACK=192.168.1.98 python3 statusd.py --dae
 
 **提问**（`ask_user_question`）不需要插件——它在会话日志里，`watch_sessions.py` 直接能抓到。
 
+### 审批这条路目前没走通（如实记录）
+
+为了让"等你点允许"也能点亮屏幕，尝试过下面这些，**都没成功**，写在这里省得后来人重复实验：
+
+| 尝试 | 结果 |
+|---|---|
+| Host 插件 `ctx.on('approval/request', …)` | 不触发（事件不走根上下文） |
+| Host 插件 `ctx.inject(['remote']).remote.$on(…)` | 不触发 |
+| 从会话日志读 | 日志里只有 `approval/policy` 配置项，没有逐次请求 |
+| Client 插件 `ctx.remote.$on(…)`（照 UI 自己的写法） | **client 半体根本没被加载**，屏幕只有 Host 半体的标记 |
+| 给 `dsh.client` 加 `immediately: true` | 无效 |
+| 修掉不存在的注入包（`@deepseek-ai/dsh-client-runtime` 实际不存在） | 无效 |
+| 去掉 `export const inject=[...]` 改为软获取（避免"等待服务"不激活） | 无效 |
+
+**结论**：在这套 DSH 的桌面版里，第三方 bundle 的 client 半体没被组合进 `window.__DSH_BOOT__` 图（对照 `matrix-theme` 的声明方式完全一致，仍然不加载）。看 `dsh-client-modules` 的源码，组合是按 Loader entry 增量协调的，可能还有未文档化的前提（例如必须经 `pnpm run build` 产出、或只在某个内部白名单里）。
+
+**所以现状**：审批这一格留空。`approval` 的显示分支（橙点硬闪）已经实现并验证过——用 `curl` 推一条 `{"kind":"approval"}` 就能看到效果，只差"真实事件接入"这一环。
+
+> 顺带发现：`dsh-plugin-notify-sound` 也注入了同一个不存在的包 `@deepseek-ai/dsh-client-runtime`，
+> 它的客户端半体大概同样从未生效。
+
 ---
 
 ## 五、API（给想自己接的人）
