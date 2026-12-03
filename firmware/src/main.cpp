@@ -590,9 +590,9 @@ void loadConfig() {
     cfg.magic      = CFG_MAGIC;
     cfg.pinIndex   = 2;            // D2 = GPIO4（AWTRIX 惯例）
     cfg.brightness = 120;
-    cfg.zigzag     = 0;
+    cfg.zigzag     = 1;   // 蛇形（本机面板必须）
     cfg.flip       = 0;
-    cfg.order      = 1;   // 1=RGB
+    cfg.order      = 0;   // 0=GRB（本机面板必须）
     cfg.map        = 1;   // 1=逐列
     cfg.clk        = 1;   // 1=彩虹流动
     strncpy(cfg.coin, "101280101", sizeof(cfg.coin));   // 广州市（天气城市代码）
