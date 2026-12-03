@@ -1,0 +1,282 @@
+# Cyber Clock → Agent Status Display
+
+把一台"厂商跑路"的淘宝行情时钟，改造成桌边的 **DeepSeek Harness / AI Agent 状态屏**：满宽大号时钟 + 右侧一列呼吸像素点，用颜色告诉你"有任务在跑 / 在等你拍板 / 干完了"。
+
+> A discontinued Taobao "crypto ticker clock" rescued and repurposed as a desk status display for an AI coding agent. ESP8266 + 8×32 WS2812B, plain HTTP API, pluggable host bridge.
+
+![显示效果](docs/preview.png)
+
+---
+
+## 一、这台表是怎么来的（以及它为什么会变成一块砖）
+
+2022 年 5 月，我在淘宝花 399 元买了一台叫 **"Cyber clock 元宇宙最酷的 clock 随时看行情 交易快人一步"** 的桌面摆件，店铺名 **RouterA 智能生活**。
+
+它的卖点很朴素：桌上一块小屏，滚动显示比特币价格，"交易快人一步"。
+
+后来发生的事情：
+
+1. **店铺关了**，售后入口变成摆设。
+2. 屏幕上的数字**永远停在 `Host`**。
+3. 想找说明书——网上根本没有。这类白牌产品从来没有电子版手册。
+
+拆开一看，谜底揭开了：
+
+| 拆开看到的 | 实际是什么 |
+|---|---|
+| 蓝色小板，丝印 `ESP8266MOD` / `Wi-Fi` | **Wemos D1 mini**（ESP8266EX，4MB Flash） |
+| 载板丝印 `LED MATRIX 2.1` + `DFPLAYER MINI` + `BME280` | **AWTRIX 2.x 兼容载板**（开源像素钟的万能底板） |
+| 屏幕背面印 `LED MATRIX 8.32 PXBOOM.COM` | **8×32 = 256 颗 WS2812B** 全彩灯板 |
+| 配网页显示 `AWTRIX Controller v0.43` | 原厂刷的就是开源项目 **AWTRIX 2.0** |
+
+也就是说：**卖家不是厂商，是把开源项目 AWTRIX 的硬件拼起来，刷了一套自己写的极简固件，套个亚克力壳卖 399。**
+
+而 AWTRIX 2.0 的架构是"哑屏 + 主机"：
+
+```
+ESP8266（只负责点灯）  ←──MQTT/二进制帧──  Host（跑在服务器上，负责所有渲染）
+```
+
+卖家把 Host 架在 `b.ihave.money:7001`。**域名没了，服务器没了，这块表就成了一块只会显示 `Host` 的砖。**
+
+屏幕没坏、主控没坏、WiFi 也没坏——它只是**没人给它发画面了**。
+
+---
+
+## 二、于是我把它改成了什么
+
+既然硬件是开源的、协议是公开的，那就自己当"Host"。不过我没有去仿 AWTRIX 的二进制帧协议，而是**直接重写了固件**，让它变成一个说 HTTP 的小显示器：
+
+```
+┌──────────────────────────────┐
+│ DSH 会话日志（所有会话）      │
+│   turn/start · tool/call      │
+│   turn/end · user/message     │
+└──────────────┬───────────────┘
+               │  watch_sessions.py（1.5s 轮询，多会话）
+               ▼
+┌──────────────────────────────┐
+│ statusd.py  127.0.0.1:7878    │  状态机：颜色 / 节奏 / 槽位 / 熄灭
+└──────────────┬───────────────┘
+               │  GET /dot?color=..&speed=..&idx=..
+               ▼
+┌──────────────────────────────┐
+│ ESP8266  192.168.x.x          │  8×32 WS2812B
+│ 满宽时钟 + 右侧一列状态点      │
+└──────────────────────────────┘
+```
+
+屏幕上只有两样东西，但信息量够用：
+
+| 你看到的 | 意思 |
+|---|---|
+| `20:31` 满宽大字 | 没事发生，就是块钟 |
+| 第 1 行 **红点呼吸** | 有任务在跑（跑命令、改文件） |
+| 某行 **橙点硬闪**（0.2s 亮/灭） | 那个会话**在等你**：等你选、等你答、等你批准 |
+| 某行 **绿点缓慢呼吸** | 那个会话这一轮做完了，**一直亮到你回话** |
+| 点熄灭 | 你已经在那个会话里回话了（= 已查看） |
+
+**多个会话 = 多颗点**，按会话在 DSH 边栏里的顺序从上往下排，最多 8 个。边栏第几个，屏上就第几行——抬眼一扫就知道是哪个窗口在等你。
+
+---
+
+## 三、你需要准备什么
+
+| 东西 | 说明 |
+|---|---|
+| **同款或类似的机器** | AWTRIX 2 系硬件：`D1 mini` + `8×32 WS2812B` + 载板。闲鱼上还能淘到同款（搜`行情时钟`/`币价时钟`/`AWTRIX`） |
+| **一根能传数据的 Micro USB 线** | ⚠️ **这是最容易踩的坑**。一拖三线、充电宝短线绝大多数只有电源线芯，插上去设备能亮灯但电脑完全不认。必须找**能连电脑传文件**的那根（手机原装线、硬盘线、相机线都行） |
+| USB 转串口驱动 | D1 mini 多半是 **CH340**。macOS 11+ 需要 DriverKit 版：<https://www.wch-ic.com/downloads/CH34XSER_MAC_ZIP.html>（装完要在「系统设置 → 通用 → 登录项与扩展」里允许，再重启） |
+| 一台常开的电脑 | 跑中继服务（Mac / Linux / 树莓派都行，本文以 macOS 为例） |
+| 螺丝刀 / 拆机片 | 只需要打开后盖，不用拆板子 |
+
+> **没有同款硬件？** 任何 ESP8266/ESP32 + WS2812B 8×32 灯板都能用，改一下 `firmware/src/main.cpp` 里的引脚和布局参数即可（见第六节）。
+
+---
+
+## 四、快速开始
+
+### 1. 拆机，确认型号
+
+打开后盖，看主控丝印：
+
+- `ESP8266MOD` / `ESP-12F` → 本文固件直接可用
+- `ESP32-*` → 需要把 `platformio.ini` 的 `platform` 换成 `espressif32`、`board` 换成对应板子
+
+顺手看一眼灯板背面：`LED MATRIX 8.32` 就是 8 行 × 32 列。
+
+### 2. 插线，确认电脑能认到
+
+```bash
+# macOS：确认 USB 总线上出现 CH340（VID 0x1A86 / PID 0x7523）
+system_profiler SPUSBHostDataType | grep -A6 -i "CH34\|Serial"
+
+# 出现 /dev/cu.usbserial-* 或 /dev/cu.wchusbserial* 就说明通了
+ls /dev/cu.*
+```
+
+> macOS 26 上 `system_profiler SPUSBDataType` 已失效，要用 `SPUSBHostDataType`。
+> 认到设备但没出现串口 → 装驱动；连 USB 设备都不出现 → **换线**，不要怀疑软件。
+
+### 3. 刷固件
+
+```bash
+pip install platformio esptool
+cd firmware
+pio run                       # 编译
+cd ..
+./tools/flash-serial.sh       # 自动找串口 → esptool 写 0x0 → 校验
+```
+
+`flash-serial.sh` 会打印 `Hash of data verified.`，看到这行就成了。
+
+> 也可以走 OTA（`tools/flash-clock.sh`），但**不推荐**：这类设备的 HTTP 上传口单连接、丢包严重，
+> 本项目实测 8 次握手只成功 1 次，而且写坏后只能靠串口救回来。
+
+### 4. 首次配网
+
+刷完第一次启动，如果它进不了你家 WiFi，会自己开一个热点：
+
+```
+SSID: CyberClock-Setup      （无密码）
+网址: http://192.168.4.1    （手机连上热点后打开）
+```
+
+在页面里填 **2.4GHz** 的 WiFi 名和密码（**5GHz 连不上**），保存后自动重启入网。
+
+网页里还能改：数据引脚、亮度、走线方式、色序、城市代码（留着以后加天气用）。
+
+### 5. 装中继服务（电脑侧）
+
+```bash
+cd host
+python3 statusd.py --daemon        # 状态中继，监听 127.0.0.1:7878
+python3 watch_sessions.py --daemon # 会话监听（所有会话）
+```
+
+macOS 想开机自启，用 `host/run.sh` + 一个 LaunchAgent（见 `host/com.mike.agent-clock.plist`，把路径改成你自己的）。
+
+> ⚠️ **launchd 的坑**：它没有权限读 `~/Documents`，脚本要放到 `~/.dsh/` 之类不受 TCC 保护的位置，
+> 否则报 `Operation not permitted`。
+
+改配置：设备 IP 通过环境变量给中继：
+
+```bash
+CLOCK_HOST=192.168.1.98 python3 statusd.py --daemon
+```
+
+### 6.（可选）接 DSH 的审批事件
+
+`plugin/` 是一个 DeepSeek Harness 插件包，把**审批 / 提问**事件也推给中继：
+
+```bash
+# 在 DSH 里安装（插件管理 → Add plugin → 指向 plugin/ 目录）
+```
+
+它分两半：
+
+- `index.js`（Host 半体）：能加载，但**订阅不到**审批/提问事件
+- `client.js`（Client 半体）：按 UI 自己的方式 `ctx.remote.$on(...)` 订阅，**需要页面重载**才注册
+
+**已知限制**：DSH 的审批是浏览器侧的内存事件，不进会话日志；而且默认策略 `never`
+（全自动批准）时压根不会弹审批。要真正看到"等你点允许"，需要：
+
+1. 把插件装好并**重载 App**（桌面版 webview 里 ⌘R 常被禁用，退出再开最稳）
+2. 把权限策略从 `never` 改成 `ask`
+
+**提问**（`ask_user_question`）不需要插件——它在会话日志里，`watch_sessions.py` 直接能抓到。
+
+---
+
+## 五、API（给想自己接的人）
+
+固件自带一个小 HTTP 服务，任何语言都能驱动：
+
+| 接口 | 作用 |
+|---|---|
+| `GET /dot?color=RRGGBB&speed=8&blink=1&idx=0&dur=0` | 点亮第 idx 行状态点（idx 0=最上），`speed` 是呼吸周期(×100ms)，`blink=1` 硬闪，`dur=0` 常驻 |
+| `GET /ack?idx=0` | 熄灭某个点；不带 idx 清全部 |
+| `GET /say?text=HELLO&color=00C8FF&dur=5` | 临时显示一行文字（>32px 自动滚动） |
+| `GET /clear` | 回默认时钟画面 |
+| `GET /status` | 状态 JSON（IP / 模式 / 点状态 / WiFi / 内存） |
+| `GET /test?p=N` | 校准图案（1=顶行 2=左列 3=四角 4=文字 7=对角线） |
+| `GET/POST /save` | 改配置：`pin / bri / zig / flip / ord / map / coin` |
+| `POST /update` | 固件上传（免密 OTA） |
+
+手动玩一下：
+
+```bash
+export CLOCK=192.168.1.98
+curl "http://$CLOCK/dot?color=00FF60&speed=26&idx=0"   # 绿点，慢慢呼吸
+curl "http://$CLOCK/dot?color=FF8000&speed=4&blink=1&idx=1"  # 橙点，硬闪
+curl "http://$CLOCK/say?text=COFFEE&color=FF8800&dur=5"
+curl "http://$CLOCK/ack"                              # 全灭
+```
+
+---
+
+## 六、硬件/协议细节（重要，别改错）
+
+这块面板的参数是**试出来的**，记录在此，改固件时不要动：
+
+```
+数据引脚  D2 = GPIO4
+布局      逐列（每 8 颗一列）：idx = x*8 + y
+走线      蛇形（奇数列 y 反向）
+色序      GRB
+尺寸      32 列 × 8 行 = 256 颗 WS2812B
+```
+
+判断方法（`/test` 校准图案）：
+
+- 整列竖条 / 文字转 90° → 布局或走线错了
+- 红绿互换 / 出现洋红 → 色序错了
+- 一切正常时，`/test?p=7`（对角线）会显示**整齐的阶梯**，每 8 列循环一次
+
+---
+
+## 七、踩坑清单（照这个顺序排查能省一晚上）
+
+| 现象 | 原因 | 解决 |
+|---|---|---|
+| 插 USB 电脑毫无反应，板上灯亮着 | **一拖三线只有电源线芯** | 换真数据线，别怀疑驱动 |
+| 出现串口但 `esptool` 连不上 | 驱动装的是 kext 老版本（macOS 11+ 已不支持） | 装 WCH 的 **DriverKit** 版驱动 |
+| 刷完掉 WiFi / 开热点不认密码 | 配置结构体写在了 EEPROM 偏移 0，覆盖了 WiFiManager 的凭据 | 配置存到**偏移 1024**，改结构就换 `CFG_MAGIC` |
+| OTA 传到一半卡住，屏幕停在 `FLASHING` | 单连接 + 丢包，传输中断 | 断电重启，改用 **USB 串口**刷 |
+| 文字糊成一团 | 用渐变衰减做拖尾 | 滚动必须**整帧清屏** |
+| 屏上只有一颗亮点 / 全黑 | 数据脚不对 | 网页里把引脚从 `D2` 换 `D4` 试 |
+| launchd 拉不起来服务 | 没有 `~/Documents` 的 TCC 权限 | 脚本移到 `~/.dsh/` 下 |
+
+---
+
+## 八、目录结构
+
+```
+.
+├── firmware/                 ESP8266 固件（PlatformIO）
+│   ├── platformio.ini
+│   └── src/main.cpp          时钟 + 状态点 + HTTP API + 配网
+├── host/                     电脑侧服务
+│   ├── statusd.py            状态中继（127.0.0.1:7878）
+│   ├── watch_sessions.py     多会话监听 → 槽位
+│   ├── run.sh                一起拉起
+│   └── com.mike.agent-clock.plist   LaunchAgent 模板
+├── plugin/                   DSH 插件（Host + Client 两半，可选）
+├── tools/
+│   ├── flash-serial.sh       USB 串口刷写（推荐）
+│   ├── flash-clock.sh        OTA 刷写（备用，会卡）
+│   └── locate-clock.sh       在局域网里找设备
+└── docs/preview.png          效果图
+```
+
+---
+
+## 九、致谢 & 说明
+
+- 硬件与最初的固件来自开源项目 **[AWTRIX 2.0](https://github.com/awtrix/AWTRIX2.0-Controller)**（作者 Blueforcer）。本项目的固件是独立重写，只沿用了"8×32 WS2812B 像素钟"这个硬件形态。
+- 感谢那位跑路的淘宝卖家——没有那块显示 `Host` 的砖，就没有这个项目。
+- 项目与 AWTRIX、深势科技（DeepSeek Harness）均无隶属关系。
+
+## License
+
+MIT

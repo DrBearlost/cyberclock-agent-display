@@ -1,0 +1,5 @@
+- insert:
+    - id: agent-clock-bridge
+      name: '@local/agent-clock-bridge'
+      config:
+        statusdUrl: http://127.0.0.1:7878

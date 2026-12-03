@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""
+watch_sessions.py —— 跟踪【所有】DSH 会话，把状态映射到状态点槽位
+
+之前只跟最新会话，导致"另一个会话在等你选择"时屏幕毫无反应。现在：
+
+- 枚举 ~/.dsh/sessions/**/session.v4.jsonl.zstd（只看 30 分钟内有改动的）
+- 每个会话独立状态机：working(红) / question(橙闪) / done(绿,常驻)
+- 按最近活跃排序分配槽位 0..7（第 1 个任务用最上面那颗点）
+- 用户在某个会话里回话（user/message）→ 该会话视为"已查看"，熄灯
+
+用法:
+    python3 watch_sessions.py            # 前台
+    python3 watch_sessions.py --daemon   # 后台，日志 ~/.dsh/agent-clock/watch.log
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+ZSTD = "/opt/homebrew/bin/zstd"
+SESSIONS = os.path.expanduser("~/.dsh/sessions")
+LOG_DIR = os.path.expanduser("~/.dsh/agent-clock")
+STATUS = os.environ.get("STATUSD_URL", "http://127.0.0.1:7878")
+MAX_SLOTS = 8
+RECENT_S = 1800          # 只看 30 分钟内动过的会话
+TAIL_LINES = 200
+WORKSPACE_JSON = os.path.expanduser("~/.dsh/storages/workspace.json")
+
+# 状态 → (颜色, 呼吸周期, 是否硬闪)
+LOOK = {
+    "working":  ("FF2020", 12, False),
+    "question": ("FF8000", 4,  True),
+    "approval": ("FF8000", 4,  True),
+    "done":     ("00FF60", 26, False),
+}
+
+_sessions = {}   # path -> {"mtime","last_seq","state","slot"}
+_lock_kind = ""
+
+
+def log(msg: str) -> None:
+    print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+def clock_get(path: str, timeout: float = 5.0):
+    try:
+        with urllib.request.urlopen(f"http://{os.environ.get('CLOCK_HOST','192.168.1.98')}{path}",
+                                    timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
+def push_event(kind: str, slot: int, text: str = "") -> None:
+    body = json.dumps({"kind": kind, "text": text, "slot": slot}).encode()
+    req = urllib.request.Request(f"{STATUS}/event", data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            r.read()
+        log(f"event {kind:8s} slot={slot} {text[:28]!r}")
+    except Exception as e:  # noqa: BLE001
+        log(f"event 失败 {kind} slot={slot}: {e}")
+
+
+def clear_slot(slot: int) -> None:
+    if clock_get(f"/ack?idx={slot}") is not None:
+        log(f"ack        slot={slot}")
+
+
+_order = {"mtime": 0.0, "rank": {}}
+
+
+def sidebar_rank() -> dict:
+    """返回 {sessionId: 边栏位置}，越小越靠上。钉住的在最前。"""
+    try:
+        m = os.path.getmtime(WORKSPACE_JSON)
+    except OSError:
+        return _order["rank"]
+    if m == _order["mtime"]:
+        return _order["rank"]
+
+    try:
+        d = json.load(open(WORKSPACE_JSON))
+    except Exception:
+        return _order["rank"]
+
+    rank = {}
+    g = d.get("global", {})
+    for sid in g.get("pinnedSessionIds", []):
+        rank.setdefault(sid, len(rank))
+    tables = d.get("tables", {}).get("workspaces", {})
+    for wid in g.get("workspaceIds", []):
+        ws = tables.get(wid) or {}
+        for sid in ws.get("sessionIds", []):
+            rank.setdefault(sid, len(rank))
+    _order["mtime"] = m
+    _order["rank"] = rank
+    return rank
+
+
+def session_id_of(path: str) -> str:
+    return os.path.basename(os.path.dirname(path))
+
+
+def list_files() -> list[str]:
+    now = time.time()
+    out = []
+    for root, _dirs, files in os.walk(SESSIONS):
+        if "session.v4.jsonl.zstd" not in files:
+            continue
+        p = os.path.join(root, "session.v4.jsonl.zstd")
+        try:
+            if now - os.path.getmtime(p) <= RECENT_S:
+                out.append(p)
+        except OSError:
+            continue
+    return out
+
+
+def read_tail(path: str) -> list[dict]:
+    try:
+        out = subprocess.run([ZSTD, "-dc", path], capture_output=True, timeout=20)
+    except Exception:
+        return []
+    evs = []
+    for ln in out.stdout.decode("utf-8", "replace").splitlines()[-TAIL_LINES:]:
+        try:
+            evs.append(json.loads(ln))
+        except Exception:
+            continue
+    return evs
+
+
+def apply_event(st: dict, ev: dict) -> None:
+    etype = ev.get("type") or ""
+    data = ev.get("data") or {}
+    if etype == "turn/start":
+        st["state"] = "working"
+    elif etype == "tool/call":
+        name = str(data.get("name") or "")
+        if name == "ask_user_question":
+            st["state"] = "question"
+        elif st.get("state") in ("", "done", "idle"):
+            st["state"] = "working"
+    elif etype == "turn/end":
+        if st.get("state") != "question":
+            st["state"] = "done"
+    elif etype == "user/message":
+        st["state"] = "idle"          # 用户回来了 → 该会话视为已查看
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--daemon", action="store_true")
+    args = ap.parse_args()
+
+    os.makedirs(LOG_DIR, exist_ok=True)
+    if args.daemon:
+        f = open(os.path.join(LOG_DIR, "watch.log"), "a", buffering=1)
+        sys.stdout = f          # type: ignore[assignment]
+        sys.stderr = f          # type: ignore[assignment]
+
+    log(f"监听所有会话：{SESSIONS}（近 {RECENT_S//60} 分钟内有改动）")
+    first = True
+
+    while True:
+        files = list_files()
+        changed = False
+
+        for p in files:
+            try:
+                mtime = os.path.getmtime(p)
+            except OSError:
+                continue
+            st = _sessions.get(p)
+            if st is None:
+                st = {"mtime": 0.0, "last_seq": -1, "state": "", "slot": None, "warm": True}
+                _sessions[p] = st
+            if mtime <= st["mtime"] and st["last_seq"] >= 0:
+                continue                       # 没变化，跳过
+
+            evs = read_tail(p)
+            st["mtime"] = mtime
+            for ev in evs:
+                seq = ev.get("seq")
+                if not isinstance(seq, int) or seq <= st["last_seq"]:
+                    continue
+                st["last_seq"] = seq
+                apply_event(st, ev)
+                t = ev.get("time")
+                if isinstance(t, (int, float)):
+                    st["last_time"] = t / 1000.0 if t > 1e12 else float(t)
+                changed = True
+            if st["warm"]:
+                st["warm"] = False
+                log(f"接入会话 {os.path.basename(os.path.dirname(p))[:20]} "
+                    f"seq={st['last_seq']} state={st['state'] or '-'}")
+
+        now = time.time()
+        for p, st in _sessions.items():
+            lt = st.get("last_time")
+            if st.get("state") == "done" and lt and now - lt > 300:
+                st["state"] = ""
+        # ---- 分配槽位：按 mtime 从新到旧 ----
+        rank = sidebar_rank()
+        active = [(p, s) for p, s in _sessions.items()
+                  if s.get("state") in LOOK and os.path.exists(p)]
+        # 与边栏一致：按 workspace + session 在边栏里的位置排，未知的排最后
+        active.sort(key=lambda kv: (rank.get(session_id_of(kv[0]), 10 ** 6),
+                                    -kv[1]["mtime"]))
+
+        used = set()
+        for idx, (p, st) in enumerate(active[:MAX_SLOTS]):
+            kind = st["state"]
+            if st.get("slot") != idx or st.get("posted") != kind:
+                color, speed, blink = LOOK[kind]
+                push_event(kind, idx)
+                st["slot"] = idx
+                st["posted"] = kind
+            used.add(idx)
+
+        # ---- 清掉不再使用的槽位 ----
+        for p, st in list(_sessions.items()):
+            slot = st.get("slot")
+            if slot is not None and slot not in used:
+                clear_slot(slot)
+                st["slot"] = None
+                st["posted"] = None
+            if st.get("state") == "idle":
+                st["state"] = ""
+            if not os.path.exists(p) and st.get("slot") is None:
+                _sessions.pop(p, None)
+
+        if first:
+            first = False
+            log("初始化完成，开始跟踪")
+        time.sleep(1.5)
+
+
+if __name__ == "__main__":
+    main()

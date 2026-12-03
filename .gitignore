@@ -1,0 +1,11 @@
+# PlatformIO
+firmware/.pio/
+firmware/*.bin
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS
+.DS_Store
