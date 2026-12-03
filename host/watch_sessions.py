@@ -138,22 +138,43 @@ def read_tail(path: str) -> list[dict]:
     return evs
 
 
+# 这些事件说明 agent 还在动
+ACTIVE_EVENTS = {
+    "turn/start", "step/start", "step/end", "tool/call", "tool/result",
+    "assistant/message", "assistant/attempt", "job/registered", "job/settled",
+    "agent/inbox/spliced", "llm/retry",
+}
+WORK_WINDOW = 90.0     # 最近 90 秒内有动作 = 正在干活
+DONE_WINDOW = 300.0    # turn/end 之后 5 分钟内保持绿点
+
+
 def apply_event(st: dict, ev: dict) -> None:
     etype = ev.get("type") or ""
     data = ev.get("data") or {}
-    if etype == "turn/start":
-        st["state"] = "working"
-    elif etype == "tool/call":
-        name = str(data.get("name") or "")
-        if name == "ask_user_question":
-            st["state"] = "question"
-        elif st.get("state") in ("", "done", "idle"):
-            st["state"] = "working"
-    elif etype == "turn/end":
-        if st.get("state") != "question":
-            st["state"] = "done"
-    elif etype == "user/message":
-        st["state"] = "idle"          # 用户回来了 → 该会话视为已查看
+    now = time.time()
+
+    if etype in ACTIVE_EVENTS:
+        st["last_act"] = now
+    if etype == "tool/call" and str(data.get("name") or "") == "ask_user_question":
+        st["question"] = True
+        st["last_act"] = now
+    if etype == "turn/end":
+        st["last_end"] = now
+    if etype == "user/message":
+        st["question"] = False      # 用户回话了 → 该会话视为已查看
+        st["last_end"] = 0.0
+
+
+def compute_state(st: dict) -> str:
+    """状态由「最近有没有动作」决定，而不是由单个 turn/end 事件决定。"""
+    now = time.time()
+    if st.get("question"):
+        return "question"
+    if now - st.get("last_act", 0) < WORK_WINDOW:
+        return "working"
+    if st.get("last_end") and now - st["last_end"] < DONE_WINDOW:
+        return "done"
+    return ""
 
 
 def main() -> None:
@@ -181,7 +202,8 @@ def main() -> None:
                 continue
             st = _sessions.get(p)
             if st is None:
-                st = {"mtime": 0.0, "last_seq": -1, "state": "", "slot": None, "warm": True}
+                st = {"mtime": 0.0, "last_seq": -1, "state": "", "slot": None,
+                      "warm": True, "last_act": 0.0, "last_end": 0.0, "question": False}
                 _sessions[p] = st
             if mtime <= st["mtime"] and st["last_seq"] >= 0:
                 continue                       # 没变化，跳过
@@ -203,12 +225,9 @@ def main() -> None:
                 log(f"接入会话 {os.path.basename(os.path.dirname(p))[:20]} "
                     f"seq={st['last_seq']} state={st['state'] or '-'}")
 
-        now = time.time()
-        for p, st in _sessions.items():
-            lt = st.get("last_time")
-            if st.get("state") == "done" and lt and now - lt > 300:
-                st["state"] = ""
-        # ---- 分配槽位：按 mtime 从新到旧 ----
+        for st in _sessions.values():
+            st["state"] = compute_state(st)
+        # ---- 分配槽位 ----
         rank = sidebar_rank()
         active = [(p, s) for p, s in _sessions.items()
                   if s.get("state") in LOOK and os.path.exists(p)]
