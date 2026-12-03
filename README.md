@@ -162,11 +162,14 @@ macOS 想开机自启，用 `host/run.sh` + 一个 LaunchAgent（见 `host/com.m
 > ⚠️ **launchd 的坑**：它没有权限读 `~/Documents`，脚本要放到 `~/.dsh/` 之类不受 TCC 保护的位置，
 > 否则报 `Operation not permitted`。
 
-改配置：设备 IP 通过环境变量给中继：
+改配置：设备地址通过环境变量给中继，**推荐直接用 mDNS 主机名**（固件会把
+`cyberclock.local` 注册出去，IP 变了也不用改）：
 
 ```bash
-CLOCK_HOST=192.168.1.98 python3 statusd.py --daemon
+CLOCK_HOST=cyberclock.local CLOCK_FALLBACK=192.168.1.98 python3 statusd.py --daemon
 ```
+
+也可以写进 `~/.dsh/agent-clock/env`（`run.sh` 会自动 source）。
 
 ### 6.（可选）接 DSH 的审批事件
 
@@ -249,6 +252,8 @@ curl "http://$CLOCK/ack"                              # 全灭
 | 文字糊成一团 | 用渐变衰减做拖尾 | 滚动必须**整帧清屏** |
 | 屏上只有一颗亮点 / 全黑 | 数据脚不对 | 网页里把引脚从 `D2` 换 `D4` 试 |
 | launchd 拉不起来服务 | 没有 `~/Documents` 的 TCC 权限 | 脚本移到 `~/.dsh/` 下 |
+| 明明在干活，屏上却不亮红点 | 推送失败（中继没起好/设备丢包）也被记成"已推送"，之后不再重试 | 已在代码里修：成功才记状态，并每 30 秒重推一次 |
+| 工作时间长却显示绿点 | 这个 DSH 每个工具调用后都发 `turn/end` | 状态按"最近 90 秒有无动作"判定，不看单个事件 |
 
 ---
 

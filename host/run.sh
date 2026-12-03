@@ -1,18 +1,17 @@
 #!/bin/bash
-# 一起拉起中继 + 会话监听；用 pid 文件管理，避免 pkill 误杀
-set -u
-DIR="$(cd "$(dirname "$0")" && pwd)"
-PY=${PYTHON:-python3}
-LOG=${AGENT_CLOCK_LOG:-$HOME/.dsh/agent-clock}
-mkdir -p "$LOG"
-
-for f in "$LOG"/*.pid; do
+# launchd 入口：用 pid 文件管理子进程，避免 pkill 误杀
+P=/Users/mike/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/bin/python3
+# 设备 IP 变了就改这里（或在 ~/.dsh/agent-clock/env 里覆盖）
+[ -f "$(dirname "$0")/env" ] && . "$(dirname "$0")/env"
+: "${CLOCK_HOST:=192.168.1.98}"
+export CLOCK_HOST
+D=$HOME/.dsh/agent-clock
+cd "$D/bin" || exit 1
+for f in "$D"/*.pid; do
   [ -f "$f" ] && { kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; }
 done
 sleep 1
-
-cd "$DIR" || exit 1
-$PY statusd.py --daemon & echo $! > "$LOG/statusd.pid"
+$P statusd.py --daemon & echo $! > "$D/statusd.pid"
 sleep 1
-$PY watch_sessions.py --daemon & echo $! > "$LOG/watch.pid"
+$P watch_sessions.py --daemon & echo $! > "$D/watch.pid"
 wait

@@ -43,7 +43,9 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CLOCK = os.environ.get("CLOCK_HOST", "192.168.1.98")
+# 优先用 mDNS 主机名（IP 变了也不怕），失败再退回固定 IP
+CLOCK = os.environ.get("CLOCK_HOST", "cyberclock.local")
+CLOCK_FALLBACK = [x for x in os.environ.get("CLOCK_FALLBACK", "192.168.1.98").split(",") if x]
 CLOCK_PORT = int(os.environ.get("CLOCK_PORT", "80"))
 BIND = ("127.0.0.1", int(os.environ.get("STATUSD_PORT", "7878")))
 LOG_DIR = os.path.expanduser("~/.dsh/agent-clock")
@@ -84,14 +86,19 @@ def log(msg: str) -> None:
 
 
 def clock_get(path: str, timeout: float = 6.0) -> str | None:
-    url = f"http://{CLOCK}:{CLOCK_PORT}{path}"
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return r.read().decode("utf-8", "replace")
-    except Exception as e:  # noqa: BLE001 - 设备偶发丢包，重试交给上层
+    hosts = [CLOCK] + [h for h in CLOCK_FALLBACK if h != CLOCK]
+    last_err = None
+    for host in hosts:
+        url = f"http://{host}:{CLOCK_PORT}{path}"
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                return r.read().decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001 - 设备偶发丢包，重试交给上层
+            last_err = f"{host}: {e}"
+    if last_err:
         with _lock:
-            _live["last_error"] = f"{time.strftime('%H:%M:%S')} {e}"
-        return None
+            _live["last_error"] = f"{time.strftime('%H:%M:%S')} {last_err}"
+    return None
 
 
 def clock_push(text: str, color: str, dur: int, retries: int = 3) -> bool:

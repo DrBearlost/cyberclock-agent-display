@@ -57,7 +57,7 @@ def clock_get(path: str, timeout: float = 5.0):
         return None
 
 
-def push_event(kind: str, slot: int, text: str = "") -> None:
+def push_event(kind: str, slot: int, text: str = "") -> bool:
     body = json.dumps({"kind": kind, "text": text, "slot": slot}).encode()
     req = urllib.request.Request(f"{STATUS}/event", data=body,
                                  headers={"Content-Type": "application/json"})
@@ -65,8 +65,10 @@ def push_event(kind: str, slot: int, text: str = "") -> None:
         with urllib.request.urlopen(req, timeout=5) as r:
             r.read()
         log(f"event {kind:8s} slot={slot} {text[:28]!r}")
+        return True
     except Exception as e:  # noqa: BLE001
         log(f"event 失败 {kind} slot={slot}: {e}")
+        return False
 
 
 def clear_slot(slot: int) -> None:
@@ -238,11 +240,12 @@ def main() -> None:
         used = set()
         for idx, (p, st) in enumerate(active[:MAX_SLOTS]):
             kind = st["state"]
-            if st.get("slot") != idx or st.get("posted") != kind:
-                color, speed, blink = LOOK[kind]
-                push_event(kind, idx)
-                st["slot"] = idx
-                st["posted"] = kind
+            stale = time.time() - st.get("posted_at", 0) > 30      # 设备可能重启过
+            if st.get("slot") != idx or st.get("posted") != kind or stale:
+                if push_event(kind, idx):                           # 成功才记录
+                    st["slot"] = idx
+                    st["posted"] = kind
+                    st["posted_at"] = time.time()
             used.add(idx)
 
         # ---- 清掉不再使用的槽位 ----
