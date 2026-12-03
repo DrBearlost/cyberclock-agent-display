@@ -43,11 +43,12 @@ struct Config {
   uint8_t  flip;
   uint8_t  order;        // 0=GRB  1=RGB
   uint8_t  map;          // 0=逐行(y*32+x)  1=逐列(x*8+y)
-  uint8_t  test;         // 0=正常  1..9=校准图案（逐帧重绘，永不被覆盖）
+  uint8_t  test;         // 0=正常  1..9=校准图案
+  uint8_t  clk;          // 时钟配色：0=固定蓝 1=彩虹流动 2=按小时 3=横向渐变
   char     coin[16];          // 城市代码（天气）
 };
 Config cfg;
-#define CFG_MAGIC 0xC1CC0C4EUL   // v4: 默认画面 = 天气 + 时间
+#define CFG_MAGIC 0xC1CC0C4FUL   // v5: 时钟配色模式
 
 const uint8_t PIN_MAP[9]  = {16, 5, 4, 0, 2, 14, 12, 13, 15};
 const char*   PIN_NAME[9] = {"D0","D1","D2","D3","D4","D5","D6","D7","D8"};
@@ -163,6 +164,39 @@ void drawChar(char ch, int16_t x0, CRGB c) {
       if (bits & (1 << row)) drawPixelSafe(x0 + col, row, c);
   }
 }
+// 时钟配色：按模式算出某一像素的颜色
+CRGB clockColorAt(int16_t x, int16_t y) {
+  switch (cfg.clk) {
+    case 1:                                   // 彩虹流动
+      return CHSV((uint8_t)(millis() / 120), 220, 255);
+    case 2: {                                 // 按小时
+      time_t now = time(nullptr);
+      struct tm t; localtime_r(&now, &t);
+      uint8_t h = (t.tm_year > 100) ? (uint8_t)((t.tm_hour * 255) / 24) : 140;
+      return CHSV(h, 210, 255);
+    }
+    case 3:                                   // 横向渐变
+      return CHSV((uint8_t)(x * 7), 210, 255);
+    default:                                  // 固定蓝
+      return CRGB(0, 150, 255);
+  }
+}
+
+// 用"逐像素配色"画一串字符（时钟专用）
+void drawTextStyled(const String& str, int16_t x0, int16_t y0) {
+  int16_t x = x0;
+  for (uint16_t i = 0; i < str.length(); i++) {
+    int gi = glyphIndex(str[i]);
+    for (uint8_t col = 0; col < 5; col++) {
+      uint8_t bits = FONT5X7[gi][col];
+      for (uint8_t row = 0; row < 7; row++)
+        if (bits & (1 << row))
+          drawPixelSafe(x + col, y0 + row, clockColorAt(x + col, y0 + row));
+    }
+    x += 6;
+  }
+}
+
 void drawText(const String& s, int16_t x0, CRGB c) {
   int16_t x = x0;
   for (uint16_t i = 0; i < s.length(); i++) { drawChar(s[i], x, c); x += 6; }
@@ -517,7 +551,7 @@ void render() {
     int w = textWidth(tb);                     // 5 字符 = 29px
     int16_t x0 = (MATRIX_W - 1 - w) / 2;       // 留出第 31 列给状态点
     if (x0 < 0) x0 = 0;
-    drawText(String(tb), x0, CRGB(0, 150, 255));
+    drawTextStyled(String(tb), x0, 0);
   }
 
   // 状态点：最右一列，第 1 个任务占最上面那颗，依次向下
@@ -560,6 +594,7 @@ void loadConfig() {
     cfg.flip       = 0;
     cfg.order      = 1;   // 1=RGB
     cfg.map        = 1;   // 1=逐列
+    cfg.clk        = 1;   // 1=彩虹流动
     strncpy(cfg.coin, "101280101", sizeof(cfg.coin));   // 广州市（天气城市代码）
     saveConfig();
   }
@@ -705,6 +740,7 @@ void setupServer() {
                "\",\"msg\":\"" + msgText + "\",\"coin\":\"" + String(cfg.coin) +
                "\",\"price\":\"" + priceStr + "\",\"change24h\":" + String(changePct, 3) +
                ",\"dots\":\"" + String([&]{ String d; for (uint8_t i=0;i<DOT_SLOTS;i++) d += dotOn[i] ? "1" : "0"; return d; }()) + "\"" +
+               ",\"clk\":" + String(cfg.clk) +
                ",\"wx\":\"" + wxText + "\",\"temp\":" + String(wxTemp, 1) +
                ",\"icon\":" + String(wxIcon) +
                ",\"pin\":\"" + String(PIN_NAME[cfg.pinIndex]) +
@@ -726,6 +762,7 @@ void setupServer() {
     if (server.hasArg("flip")) cfg.flip = server.arg("flip").toInt() ? 1 : 0;
     if (server.hasArg("ord"))  cfg.order = server.arg("ord").toInt() ? 1 : 0;
     if (server.hasArg("map"))  cfg.map   = server.arg("map").toInt() ? 1 : 0;
+    if (server.hasArg("clk"))  cfg.clk   = constrain(server.arg("clk").toInt(), 0, 3);
     saveConfig();
     server.send(200, "text/html; charset=utf-8", "<meta charset=utf-8><p>已保存，重启中…</p>");
     delay(1000);

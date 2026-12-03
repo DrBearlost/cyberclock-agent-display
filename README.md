@@ -228,7 +228,7 @@ CLOCK_HOST=cyberclock.local CLOCK_FALLBACK=192.168.1.98 python3 statusd.py --dae
 | `GET /clear` | 回默认时钟画面 |
 | `GET /status` | 状态 JSON（IP / 模式 / 点状态 / WiFi / 内存） |
 | `GET /test?p=N` | 校准图案（1=顶行 2=左列 3=四角 4=文字 7=对角线） |
-| `GET/POST /save` | 改配置：`pin / bri / zig / flip / ord / map / coin` |
+| `GET/POST /save` | 改配置：`pin / bri / zig / flip / ord / map / clk / coin` |
 | `POST /update` | 固件上传（免密 OTA） |
 
 手动玩一下：
