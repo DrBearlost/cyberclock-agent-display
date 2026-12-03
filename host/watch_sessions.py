@@ -152,7 +152,14 @@ ACTIVE_EVENTS = {
     "agent/inbox/spliced", "llm/retry",
 }
 STALE_ACT = 150.0      # 没有 turn/end 收尾时，动作超过这么久就不再算"在干"
-TURN_GRACE = 6.0       # turn/end 之后这么久没新动作 = 这一轮真结束了
+TURN_GRACE = 20.0      # turn/end 之后这么久没新动作 = 这一轮真结束了（模型思考有时间差）
+# 硬信号：还有未收尾的后台任务 / 未返回的工具调用，就一定是在跑
+PENDING_EVENTS = {
+    "job/registered": ("jobs", +1),
+    "job/settled":    ("jobs", -1),
+    "tool/call":      ("calls", +1),
+    "tool/result":    ("calls", -1),
+}
 DONE_WINDOW = 300.0    # 绿点保持 5 分钟
 
 
@@ -170,6 +177,12 @@ def apply_event(st: dict, ev: dict) -> None:
 
     if etype in ACTIVE_EVENTS:
         st["last_act"] = now
+
+    pending = PENDING_EVENTS.get(etype)
+    if pending:
+        key, delta = pending
+        val = max(0, st.get(key, 0) + delta)
+        st[key] = val
     if etype == "tool/call" and str(data.get("name") or "") == "ask_user_question":
         st["question"] = True
         st["last_act"] = now
@@ -192,6 +205,15 @@ def compute_state(st: dict) -> str:
     now = time.time()
     if st.get("question"):
         return "question"
+
+    # 计数器安全阀：长时间完全没动静就归零，避免历史上的"未收尾"永久占着红点
+    if now - st.get("last_act", 0) > 600:
+        st["jobs"] = 0
+        st["calls"] = 0
+
+    # 硬信号优先级最高：有没跑完的任务/工具，就是"在干"
+    if st.get("jobs", 0) > 0 or st.get("calls", 0) > 0:
+        return "working"
 
     act = st.get("last_act", 0.0)
     end = st.get("last_end", 0.0)
@@ -236,7 +258,8 @@ def main() -> None:
             st = _sessions.get(p)
             if st is None:
                 st = {"mtime": 0.0, "last_seq": -1, "state": "", "slot": None,
-                      "warm": True, "last_act": 0.0, "last_end": 0.0, "question": False}
+                      "warm": True, "last_act": 0.0, "last_end": 0.0, "question": False,
+                      "jobs": 0, "calls": 0}
                 _sessions[p] = st
             if mtime <= st["mtime"] and st["last_seq"] >= 0:
                 continue                       # 没变化，跳过
