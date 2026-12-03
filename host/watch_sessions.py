@@ -71,9 +71,14 @@ def push_event(kind: str, slot: int, text: str = "") -> bool:
         return False
 
 
-def clear_slot(slot: int) -> None:
-    if clock_get(f"/ack?idx={slot}") is not None:
-        log(f"ack        slot={slot}")
+def clear_slot(slot: int, retries: int = 3) -> bool:
+    for i in range(retries):
+        if clock_get(f"/ack?idx={slot}") is not None:
+            log(f"ack        slot={slot}")
+            return True
+        time.sleep(0.5 * (i + 1))
+    log(f"ack 失败   slot={slot}（下轮重试）")
+    return False
 
 
 _order = {"mtime": 0.0, "rank": {}}
@@ -146,6 +151,7 @@ ACTIVE_EVENTS = {
     "assistant/message", "assistant/attempt", "job/registered", "job/settled",
     "agent/inbox/spliced", "llm/retry",
 }
+STALE_ACT = 150.0      # 没有 turn/end 收尾时，动作超过这么久就不再算"在干"
 TURN_GRACE = 6.0       # turn/end 之后这么久没新动作 = 这一轮真结束了
 DONE_WINDOW = 300.0    # 绿点保持 5 分钟
 
@@ -191,7 +197,9 @@ def compute_state(st: dict) -> str:
     end = st.get("last_end", 0.0)
 
     if act > end:                       # 结束之后还有新动作
-        return "working"
+        # 但必须有时间上限：某些会话最后一条是 job/* 之类，没有 turn/end 收尾，
+        # 不设上限就会永远亮红点（实测踩过）
+        return "working" if now - act < STALE_ACT else "done" if now - act < DONE_WINDOW else ""
     if end and now - end < TURN_GRACE:  # 刚结束，给它 6 秒看看还会不会继续
         return "working"
     if end and now - end < DONE_WINDOW:
@@ -275,9 +283,9 @@ def main() -> None:
         for p, st in list(_sessions.items()):
             slot = st.get("slot")
             if slot is not None and slot not in used:
-                clear_slot(slot)
-                st["slot"] = None
-                st["posted"] = None
+                if clear_slot(slot):          # 只有确认熄灭才更新记录
+                    st["slot"] = None
+                    st["posted"] = None
             if st.get("state") == "idle":
                 st["state"] = ""
             if not os.path.exists(p) and st.get("slot") is None:
