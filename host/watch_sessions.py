@@ -22,6 +22,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import threading
 
 ZSTD = "/opt/homebrew/bin/zstd"
 SESSIONS = os.path.expanduser("~/.dsh/sessions")
@@ -113,6 +114,62 @@ def sidebar_rank() -> dict:
     return rank
 
 
+_title_cache = {"title": None, "at": 0.0}
+
+
+def title_poller() -> None:
+    """后台线程：每 ~3 秒问一次前台窗口标题（osascript 单次约 8 秒，串行即可）。"""
+    while True:
+        t = frontmost_session_title()
+        _title_cache["title"] = t
+        _title_cache["at"] = time.time()
+
+
+def current_viewing() -> str | None:
+    t = _title_cache["title"]
+    if t and time.time() - _title_cache["at"] < 60:
+        return t
+    return None
+
+
+def title_of(path: str) -> str:
+    """从会话日志里取最后一个 session/title（启动时补一次，之后靠事件更新）。"""
+    try:
+        out = subprocess.run([ZSTD, "-dc", path], capture_output=True, timeout=20)
+    except Exception:
+        return ""
+    title = ""
+    for ln in out.stdout.decode("utf-8", "replace").splitlines():
+        if '"session/title"' not in ln:
+            continue
+        try:
+            ev = json.loads(ln)
+        except Exception:
+            continue
+        t = (ev.get("data") or {}).get("title")
+        if isinstance(t, str) and t.strip():
+            title = t.strip()
+    return title
+
+
+def frontmost_session_title():
+    """读 DSH 窗口标题（形如 "CyberClock — DeepSeek Harness"），拿到当前打开的会话名。"""
+    try:
+        out = subprocess.run(
+            ["osascript", "-e",
+             'tell application "System Events" to tell process "DeepSeek Harness" to get name of window 1'],
+            capture_output=True, timeout=3)
+    except Exception:
+        return None
+    if out.returncode != 0:
+        return None
+    raw = out.stdout.decode("utf-8", "replace").strip()
+    for sep in (" \u2014 ", " - ", " — "):
+        if sep in raw:
+            return raw.split(sep)[0].strip()
+    return raw or None
+
+
 def device_dots():
     """读设备 /status 里的点阵位图（如 "11000000"），拿不到返回 None。"""
     raw = clock_get("/status")
@@ -193,6 +250,11 @@ def apply_event(st: dict, ev: dict) -> None:
     if etype in ACTIVE_EVENTS:
         st["last_act"] = now
 
+    # 标题（用于和窗口标题比对，判断"你正在看哪个会话"）
+    t = data.get("title")
+    if isinstance(t, str) and t.strip():
+        st["title"] = t.strip()
+
     pending = PENDING_EVENTS.get(etype)
     if pending:
         key, delta = pending
@@ -201,6 +263,8 @@ def apply_event(st: dict, ev: dict) -> None:
     if etype == "tool/call" and str(data.get("name") or "") == "ask_user_question":
         st["question"] = True
         st["last_act"] = now
+    if etype in ("turn/start", "tool/call", "assistant/message"):
+        st["seen"] = False        # 有新动作 → 重新需要提醒
     if etype == "turn/end":
         st["last_end"] = now
     if etype == "user/message":
@@ -256,6 +320,7 @@ def main() -> None:
         sys.stderr = f          # type: ignore[assignment]
 
     log(f"监听所有会话：{SESSIONS}（近 {RECENT_S//60} 分钟内有改动）")
+    threading.Thread(target=title_poller, daemon=True).start()
     # 启动时先清空所有槽位，避免上一轮遗留的点假装还在工作
     if clock_get("/ack") is not None:
         log("启动清理：槽位已全部熄灭")
@@ -291,13 +356,20 @@ def main() -> None:
                 if isinstance(t, (int, float)):
                     st["last_time"] = t / 1000.0 if t > 1e12 else float(t)
                 changed = True
+            if not st.get("title"):
+                st["title"] = title_of(p)
             if st["warm"]:
                 st["warm"] = False
                 log(f"接入会话 {os.path.basename(os.path.dirname(p))[:20]} "
                     f"seq={st['last_seq']} state={st['state'] or '-'}")
 
+        viewing = current_viewing()
         for st in _sessions.values():
+            if viewing and st.get("title") == viewing:
+                st["seen"] = True          # 你正看着它 → 不需要绿点提醒
             st["state"] = compute_state(st)
+            if st["state"] == "done" and st.get("seen"):
+                st["state"] = ""           # 看过了就不再亮绿点
         # ---- 分配槽位 ----
         rank = sidebar_rank()
         active = [(p, s) for p, s in _sessions.items()
