@@ -40,7 +40,8 @@ LOOK = {
     "done":     ("00FF60", 26, False),
 }
 
-_sessions = {}   # path -> {"mtime","last_seq","state","slot"}
+_sessions = {}       # path -> 每会话状态
+_slot_owner = {}     # slot -> path（谁占着这一行）   # path -> {"mtime","last_seq","state","slot"}
 _lock_kind = ""
 
 
@@ -110,6 +111,20 @@ def sidebar_rank() -> dict:
     _order["mtime"] = m
     _order["rank"] = rank
     return rank
+
+
+def device_dots():
+    """读设备 /status 里的点阵位图（如 "11000000"），拿不到返回 None。"""
+    raw = clock_get("/status")
+    if not raw:
+        return None
+    try:
+        m = json.loads(raw).get("dots", "")
+    except Exception:
+        return None
+    if not isinstance(m, str) or len(m) < MAX_SLOTS:
+        return None
+    return [c == "1" for c in m[:MAX_SLOTS]]
 
 
 def session_id_of(path: str) -> str:
@@ -291,28 +306,39 @@ def main() -> None:
         active.sort(key=lambda kv: (rank.get(session_id_of(kv[0]), 10 ** 6),
                                     -kv[1]["mtime"]))
 
-        used = set()
+        # ---- 分配槽位（紧凑：永远从 0 开始连续，前面空了自动补位）----
+        desired = []
         for idx, (p, st) in enumerate(active[:MAX_SLOTS]):
+            desired.append((idx, p, st))
+
+        for idx, p, st in desired:
+            owner = _slot_owner.get(idx)
+            if owner != p:
+                if owner is not None:            # 这行原来是别人的 → 先清掉
+                    clear_slot(idx)
+                _slot_owner[idx] = p
+
             kind = st["state"]
-            stale = time.time() - st.get("posted_at", 0) > 30      # 设备可能重启过
+            stale = time.time() - st.get("posted_at", 0) > 30
             if st.get("slot") != idx or st.get("posted") != kind or stale:
-                if push_event(kind, idx):                           # 成功才记录
+                if push_event(kind, idx):
                     st["slot"] = idx
                     st["posted"] = kind
                     st["posted_at"] = time.time()
-            used.add(idx)
 
-        # ---- 清掉不再使用的槽位 ----
-        for p, st in list(_sessions.items()):
-            slot = st.get("slot")
-            if slot is not None and slot not in used:
-                if clear_slot(slot):          # 只有确认熄灭才更新记录
-                    st["slot"] = None
-                    st["posted"] = None
-            if st.get("state") == "idle":
-                st["state"] = ""
-            if not os.path.exists(p) and st.get("slot") is None:
-                _sessions.pop(p, None)
+        # ---- 与设备真实状态对账：多出来的熄灭，该亮没亮的重推 ----
+        want = {idx for idx, _p, _st in desired}
+        mask = device_dots()
+        if mask is not None:
+            for slot in range(MAX_SLOTS):
+                if mask[slot] and slot not in want:
+                    if clear_slot(slot):          # 熄灭多出来的（含外部点亮的）
+                        _slot_owner[slot] = None
+        # 该亮却没亮（设备重启/漏推）→ 清掉记录让它下轮重推
+        for idx, p, st in desired:
+            if mask is not None and not mask[idx]:
+                st["posted"] = None
+                st["posted_at"] = 0
 
         if first:
             first = False
