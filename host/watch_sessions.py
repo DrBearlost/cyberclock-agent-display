@@ -150,10 +150,17 @@ WORK_WINDOW = 90.0     # 最近 90 秒内有动作 = 正在干活
 DONE_WINDOW = 300.0    # turn/end 之后 5 分钟内保持绿点
 
 
+def _ev_time(ev: dict) -> float:
+    t = ev.get("time")
+    if isinstance(t, (int, float)) and t > 0:
+        return t / 1000.0 if t > 1e12 else float(t)
+    return time.time()
+
+
 def apply_event(st: dict, ev: dict) -> None:
     etype = ev.get("type") or ""
     data = ev.get("data") or {}
-    now = time.time()
+    now = _ev_time(ev)          # 用事件自己的时间，重放历史时才不会把旧事件当成"刚刚"
 
     if etype in ACTIVE_EVENTS:
         st["last_act"] = now
@@ -165,6 +172,7 @@ def apply_event(st: dict, ev: dict) -> None:
     if etype == "user/message":
         st["question"] = False      # 用户回话了 → 该会话视为已查看
         st["last_end"] = 0.0
+    st["last_time"] = now
 
 
 def compute_state(st: dict) -> str:
@@ -191,6 +199,9 @@ def main() -> None:
         sys.stderr = f          # type: ignore[assignment]
 
     log(f"监听所有会话：{SESSIONS}（近 {RECENT_S//60} 分钟内有改动）")
+    # 启动时先清空所有槽位，避免上一轮遗留的点假装还在工作
+    if clock_get("/ack") is not None:
+        log("启动清理：槽位已全部熄灭")
     first = True
 
     while True:
