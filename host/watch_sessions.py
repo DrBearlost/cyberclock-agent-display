@@ -146,8 +146,8 @@ ACTIVE_EVENTS = {
     "assistant/message", "assistant/attempt", "job/registered", "job/settled",
     "agent/inbox/spliced", "llm/retry",
 }
-WORK_WINDOW = 90.0     # 最近 90 秒内有动作 = 正在干活
-DONE_WINDOW = 300.0    # turn/end 之后 5 分钟内保持绿点
+TURN_GRACE = 6.0       # turn/end 之后这么久没新动作 = 这一轮真结束了
+DONE_WINDOW = 300.0    # 绿点保持 5 分钟
 
 
 def _ev_time(ev: dict) -> float:
@@ -176,13 +176,25 @@ def apply_event(st: dict, ev: dict) -> None:
 
 
 def compute_state(st: dict) -> str:
-    """状态由「最近有没有动作」决定，而不是由单个 turn/end 事件决定。"""
+    """判定顺序：
+       1. 挂着提问 → 橙点（最高优先级）
+       2. turn/end 之后又出现动作 → 还在干（红）
+       3. turn/end 之后安静不到 6 秒 → 仍在干（红，吸收"每个工具调用后的假 end"）
+       4. turn/end 之后安静超过 6 秒 → 这一轮真结束（绿，保持 5 分钟）
+       5. 其它 → 熄灭
+    """
     now = time.time()
     if st.get("question"):
         return "question"
-    if now - st.get("last_act", 0) < WORK_WINDOW:
+
+    act = st.get("last_act", 0.0)
+    end = st.get("last_end", 0.0)
+
+    if act > end:                       # 结束之后还有新动作
         return "working"
-    if st.get("last_end") and now - st["last_end"] < DONE_WINDOW:
+    if end and now - end < TURN_GRACE:  # 刚结束，给它 6 秒看看还会不会继续
+        return "working"
+    if end and now - end < DONE_WINDOW:
         return "done"
     return ""
 
