@@ -118,17 +118,52 @@ def sidebar_rank() -> dict:
 _title_cache = {"title": None, "at": 0.0}
 
 
+TITLE_SCRIPT = """
+repeat
+	try
+		tell application "System Events" to tell process "DeepSeek Harness" to set t to name of window 1
+		log t
+	end try
+	delay 0.5
+end repeat
+"""
+
+
 def title_poller() -> None:
-    """后台线程：每 ~3 秒问一次前台窗口标题（osascript 单次约 8 秒，串行即可）。"""
+    """常驻 AppleScript，每 0.5 秒把前台窗口标题打到 stderr；Python 逐行读。
+
+    每次单启 osascript 要 ~8 秒（System Events 冷启动），常驻后每行只要 ~0.2 秒，
+    这样"你切到哪个会话"能在 1 秒内被感知。
+    """
+    script_path = os.path.join(LOG_DIR, "title_poll.applescript")
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(script_path, "w") as f:
+            f.write(TITLE_SCRIPT)
+    except Exception:
+        pass
+
     while True:
-        t = frontmost_session_title()
-        _title_cache["title"] = t
-        _title_cache["at"] = time.time()
+        try:
+            proc = subprocess.Popen(["osascript", script_path],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, bufsize=1,
+                                    text=True)
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                t = line.strip()
+                if t:
+                    _title_cache["title"] = t
+                    _title_cache["at"] = time.time()
+            proc.wait()
+        except Exception as e:  # noqa: BLE001
+            log(f"标题轮询异常: {e}")
+        time.sleep(2)
 
 
 def current_viewing() -> str | None:
     t = _title_cache["title"]
-    if t and time.time() - _title_cache["at"] < 60:
+    if t and time.time() - _title_cache["at"] < 5:
         return t
     return None
 

@@ -348,7 +348,8 @@ WiFiManager 把 WiFi 凭据存在偏移 0。我第一版把配置结构体也写
 连 `session_projcache` 的 mtime 都只跟着"有新事件"走（实测打开旧会话不会更新）。
 
 但 **DSH 的窗口标题就是当前会话的标题**（形如 `CyberClock — DeepSeek Harness`）。
-于是用一个后台线程每 ~3 秒问一次 `osascript`（单次约 8 秒，必须异步 + 缓存），
+于是起一个**常驻 AppleScript**（每 0.5 秒把标题 `log` 到 stderr，Python 逐行读）。
+注意：每次单启 `osascript` 要 ~8 秒（System Events 冷启动），常驻后每行仅 ~0.2 秒，
 拿标题去和会话标题比对：匹配上的会话标记为"正在看"，它的绿点就不再亮。
 没被打开过的会话，绿点会一直留着提醒你。
 
