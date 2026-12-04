@@ -224,14 +224,9 @@ ACTIVE_EVENTS = {
     "agent/inbox/spliced", "llm/retry",
 }
 STALE_ACT = 150.0      # 没有 turn/end 收尾时，动作超过这么久就不再算"在干"
-TURN_GRACE = 20.0      # turn/end 之后这么久没新动作 = 这一轮真结束了（模型思考有时间差）
+TURN_GRACE = 0.0   # 不再需要观察期（turn/end 每轮只发一次）      # turn/end 之后这么久没新动作 = 这一轮真结束了（模型思考有时间差）
 # 硬信号：还有未收尾的后台任务 / 未返回的工具调用，就一定是在跑
-PENDING_EVENTS = {
-    "job/registered": ("jobs", +1),
-    "job/settled":    ("jobs", -1),
-    "tool/call":      ("calls", +1),
-    "tool/result":    ("calls", -1),
-}
+OPEN_JOB_TTL = 600.0   # 单个任务挂超过 30 分钟视为丢失，强制丢弃
 DONE_WINDOW = 300.0    # 绿点保持 5 分钟
 
 
@@ -255,11 +250,212 @@ def apply_event(st: dict, ev: dict) -> None:
     if isinstance(t, str) and t.strip():
         st["title"] = t.strip()
 
-    pending = PENDING_EVENTS.get(etype)
-    if pending:
-        key, delta = pending
-        val = max(0, st.get(key, 0) + delta)
-        st[key] = val
+    # 按 ID 记账：未收尾的任务 / 未返回的工具调用（避免计数器漂移）
+    if etype == "job/registered":
+        jid = data.get("jobId") or data.get("label") or "?"
+        st.setdefault("jobs_open", {})[str(jid)] = now
+    elif etype == "job/settled":
+        jid = data.get("jobId") or data.get("label") or "?"
+        st.setdefault("jobs_open", {}).pop(str(jid), None)
+    elif etype == "tool/call":
+        cid = data.get("callId")
+        if cid:
+            st.setdefault("calls_open", {})[str(cid)] = now
+    elif etype == "tool/result":
+        cid = None
+        msg = data.get("message") or {}
+        src = msg.get("source") if isinstance(msg, dict) else None
+        if isinstance(src, dict):
+            cid = src.get("callId") or src.get("subCallId")
+        calls = st.setdefault("calls_open", {})
+        if cid and str(cid) in calls:
+            calls.pop(str(cid), None)
+        elif calls:                       # 拿不到 ID 就弹掉最早的一个
+            calls.pop(next(iter(calls)), None)
+    if etype == "tool/call" and str(data.get("name") or "") == "ask_user_question":
+        st["question"] = True
+        st["last_act"] = now
+    if etype in ("turn/start", "tool/call", "assistant/message"):
+        st["seen"] = False        # 有新动作 → 重新需要提醒
+    if etype == "turn/end":
+        st["last_end"] = now
+    if etype == "user/message":
+        st["question"] = False      # 用户回话了 → 该会话视为已查看
+        st["last_end"] = 0.0
+    st["last_time"] = now
+
+
+def compute_state(st: dict) -> str:
+    """判定顺序（与 DSH 边栏的未读语义对齐）：
+       1. 挂着提问                      → 橙点
+       2. turn/end 之后没有新动作        → 绿点（立即可见，不再等观察期）
+       3. 结束之后又有动作 / 有未收尾任务 → 红点
+       4. 其它                          → 熄灭
+    """
+    now = time.time()
+    if st.get("question"):
+        return "question"
+
+    act = st.get("last_act", 0.0)
+    end = st.get("last_end", 0.0)
+
+    # 这一轮真的结束了（且之后没有新动作）→ 立刻绿，和边栏一样及时
+    if end and end >= act:
+        return "done" if now - end < DONE_WINDOW else ""
+
+    # 结束之后还有动作，或仍有未收尾的任务/调用（且最近还在动）→ 红
+    if act > end:
+        if now - act < STALE_ACT:
+            return "working"
+        return "done" if now - act < DONE_WINDOW else ""
+
+    if st.get("jobs_open") or st.get("calls_open"):
+        if now - act < STALE_ACT:
+            return "working"
+
+    return ""
+
+
+def title_of(path: str) -> str:
+    """从会话日志里取最后一个 session/title（启动时补一次，之后靠事件更新）。"""
+    try:
+        out = subprocess.run([ZSTD, "-dc", path], capture_output=True, timeout=20)
+    except Exception:
+        return ""
+    title = ""
+    for ln in out.stdout.decode("utf-8", "replace").splitlines():
+        if '"session/title"' not in ln:
+            continue
+        try:
+            ev = json.loads(ln)
+        except Exception:
+            continue
+        t = (ev.get("data") or {}).get("title")
+        if isinstance(t, str) and t.strip():
+            title = t.strip()
+    return title
+
+
+def frontmost_session_title():
+    """读 DSH 窗口标题（形如 "CyberClock — DeepSeek Harness"），拿到当前打开的会话名。"""
+    try:
+        out = subprocess.run(
+            ["osascript", "-e",
+             'tell application "System Events" to tell process "DeepSeek Harness" to get name of window 1'],
+            capture_output=True, timeout=3)
+    except Exception:
+        return None
+    if out.returncode != 0:
+        return None
+    raw = out.stdout.decode("utf-8", "replace").strip()
+    for sep in (" \u2014 ", " - ", " — "):
+        if sep in raw:
+            return raw.split(sep)[0].strip()
+    return raw or None
+
+
+def device_dots():
+    """读设备 /status 里的点阵位图（如 "11000000"），拿不到返回 None。"""
+    raw = clock_get("/status")
+    if not raw:
+        return None
+    try:
+        m = json.loads(raw).get("dots", "")
+    except Exception:
+        return None
+    if not isinstance(m, str) or len(m) < MAX_SLOTS:
+        return None
+    return [c == "1" for c in m[:MAX_SLOTS]]
+
+
+def session_id_of(path: str) -> str:
+    return os.path.basename(os.path.dirname(path))
+
+
+def list_files() -> list[str]:
+    now = time.time()
+    out = []
+    for root, _dirs, files in os.walk(SESSIONS):
+        if "session.v4.jsonl.zstd" not in files:
+            continue
+        p = os.path.join(root, "session.v4.jsonl.zstd")
+        try:
+            if now - os.path.getmtime(p) <= RECENT_S:
+                out.append(p)
+        except OSError:
+            continue
+    return out
+
+
+def read_tail(path: str) -> list[dict]:
+    try:
+        out = subprocess.run([ZSTD, "-dc", path], capture_output=True, timeout=20)
+    except Exception:
+        return []
+    evs = []
+    for ln in out.stdout.decode("utf-8", "replace").splitlines()[-TAIL_LINES:]:
+        try:
+            evs.append(json.loads(ln))
+        except Exception:
+            continue
+    return evs
+
+
+# 这些事件说明 agent 还在动
+ACTIVE_EVENTS = {
+    "turn/start", "step/start", "step/end", "tool/call", "tool/result",
+    "assistant/message", "assistant/attempt", "job/registered", "job/settled",
+    "agent/inbox/spliced", "llm/retry",
+}
+STALE_ACT = 150.0      # 没有 turn/end 收尾时，动作超过这么久就不再算"在干"
+TURN_GRACE = 0.0   # 不再需要观察期（turn/end 每轮只发一次）      # turn/end 之后这么久没新动作 = 这一轮真结束了（模型思考有时间差）
+# 硬信号：还有未收尾的后台任务 / 未返回的工具调用，就一定是在跑
+OPEN_JOB_TTL = 600.0   # 单个任务挂超过 30 分钟视为丢失，强制丢弃
+DONE_WINDOW = 300.0    # 绿点保持 5 分钟
+
+
+def _ev_time(ev: dict) -> float:
+    t = ev.get("time")
+    if isinstance(t, (int, float)) and t > 0:
+        return t / 1000.0 if t > 1e12 else float(t)
+    return time.time()
+
+
+def apply_event(st: dict, ev: dict) -> None:
+    etype = ev.get("type") or ""
+    data = ev.get("data") or {}
+    now = _ev_time(ev)          # 用事件自己的时间，重放历史时才不会把旧事件当成"刚刚"
+
+    if etype in ACTIVE_EVENTS:
+        st["last_act"] = now
+
+    # 标题（用于和窗口标题比对，判断"你正在看哪个会话"）
+    t = data.get("title")
+    if isinstance(t, str) and t.strip():
+        st["title"] = t.strip()
+
+    # 按 ID 记账：未收尾的任务 / 未返回的工具调用（避免计数器漂移）
+    if etype == "job/registered":
+        jid = data.get("jobId") or data.get("label") or "?"
+        st.setdefault("jobs_open", {})[str(jid)] = now
+    elif etype == "job/settled":
+        jid = data.get("jobId") or data.get("label") or "?"
+        st.setdefault("jobs_open", {}).pop(str(jid), None)
+    elif etype == "tool/call":
+        cid = data.get("callId")
+        if cid:
+            st.setdefault("calls_open", {})[str(cid)] = now
+    elif etype == "tool/result":
+        cid = None
+        msg = data.get("message") or {}
+        src = msg.get("source") if isinstance(msg, dict) else None
+        if isinstance(src, dict):
+            cid = src.get("callId") or src.get("subCallId")
+        calls = st.setdefault("calls_open", {})
+        if cid and str(cid) in calls:
+            calls.pop(str(cid), None)
+        elif calls:                       # 拿不到 ID 就弹掉最早的一个
+            calls.pop(next(iter(calls)), None)
     if etype == "tool/call" and str(data.get("name") or "") == "ask_user_question":
         st["question"] = True
         st["last_act"] = now
@@ -285,13 +481,15 @@ def compute_state(st: dict) -> str:
     if st.get("question"):
         return "question"
 
-    # 计数器安全阀：长时间完全没动静就归零，避免历史上的"未收尾"永久占着红点
-    if now - st.get("last_act", 0) > 600:
-        st["jobs"] = 0
-        st["calls"] = 0
+    # 安全阀：太久没动静的挂起项视为丢失（设备无关，纯数据卫生）
+    for key in ("jobs_open", "calls_open"):
+        d = st.get(key) or {}
+        for k in [k for k, t in d.items() if now - t > OPEN_JOB_TTL]:
+            d.pop(k, None)
 
-    # 硬信号优先级最高：有没跑完的任务/工具，就是"在干"
-    if st.get("jobs", 0) > 0 or st.get("calls", 0) > 0:
+    # 硬信号：有未收尾的任务 / 未返回的调用，且这个会话最近确实还在动 → 在干
+    # （不加"最近有动静"这个门，进程被中断留下的僵尸 job 会让它永远红）
+    if (st.get("jobs_open") or st.get("calls_open")) and now - st.get("last_act", 0) < 300:
         return "working"
 
     act = st.get("last_act", 0.0)
@@ -339,7 +537,7 @@ def main() -> None:
             if st is None:
                 st = {"mtime": 0.0, "last_seq": -1, "state": "", "slot": None,
                       "warm": True, "last_act": 0.0, "last_end": 0.0, "question": False,
-                      "jobs": 0, "calls": 0}
+                      "jobs_open": {}, "calls_open": {}}
                 _sessions[p] = st
             if mtime <= st["mtime"] and st["last_seq"] >= 0:
                 continue                       # 没变化，跳过
