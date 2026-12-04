@@ -803,13 +803,19 @@ def main() -> None:
             if _prev_viewing:
                 # 刚切走 → 那个会话视为已读：标记 seen 并立刻熄灯
                 for _p, _st in _sessions.items():
-                    if _st.get("title") == _prev_viewing:
-                        _st["seen"] = True
+                    if _st.get("title") != _prev_viewing:
+                        continue
+                    _st["seen"] = True
+                    # 只有"绿点（已完成待看）"才因为切走而熄灭；
+                    # 正在跑的会话（红点）不该被误熄，否则下一轮又会亮回来 → 看起来闪一下
+                    if _st.get("posted") == "done":
                         slot = _st.get("slot")
                         if slot is not None and clear_slot(slot):
                             _st["slot"] = None
                             _st["posted"] = None
-                        log(f"切走   {_prev_viewing[:16]} → 视为已读")
+                        log(f"切走   {_prev_viewing[:16]} → 已读，绿点熄灭")
+                    else:
+                        log(f"切走   {_prev_viewing[:16]} → 已读（当前是 {_st.get('posted') or '无'}，不动灯）")
             _prev_viewing = viewing
         for st in _sessions.values():
             if viewing and st.get("title") == viewing:
