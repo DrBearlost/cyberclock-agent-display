@@ -42,6 +42,7 @@ LOOK = {
 }
 
 _sessions = {}       # path -> 每会话状态
+_prev_viewing = None
 _slot_owner = {}     # slot -> path（谁占着这一行）   # path -> {"mtime","last_seq","state","slot"}
 _lock_kind = ""
 
@@ -796,7 +797,20 @@ def main() -> None:
                 log(f"接入会话 {os.path.basename(os.path.dirname(p))[:20]} "
                     f"seq={st['last_seq']} state={st['state'] or '-'}")
 
+        global _prev_viewing
         viewing = current_viewing()
+        if viewing != _prev_viewing:
+            if _prev_viewing:
+                # 刚切走 → 那个会话视为已读：标记 seen 并立刻熄灯
+                for _p, _st in _sessions.items():
+                    if _st.get("title") == _prev_viewing:
+                        _st["seen"] = True
+                        slot = _st.get("slot")
+                        if slot is not None and clear_slot(slot):
+                            _st["slot"] = None
+                            _st["posted"] = None
+                        log(f"切走   {_prev_viewing[:16]} → 视为已读")
+            _prev_viewing = viewing
         for st in _sessions.values():
             if viewing and st.get("title") == viewing:
                 st["seen"] = True          # 你正看着它 → 不需要绿点提醒
@@ -824,6 +838,12 @@ def main() -> None:
                 _slot_owner[idx] = p
 
             kind = st["state"]
+            prev = st.get("posted")
+            if prev != kind:
+                now_t = time.time()
+                log(f"迁移 {st.get('title','?')[:16]:16s} {prev or '(熄)':9s} → {kind or '(熄)':9s}"
+                    f"  turn_open={st.get('turn_open')} 提问={st.get('question')}"
+                    f" 动作={int(now_t-st.get('last_act',0))}s前 end={int(now_t-st['last_end']) if st.get('last_end') else '-'}s前")
             stale = time.time() - st.get("posted_at", 0) > 30
             if st.get("slot") != idx or st.get("posted") != kind or stale:
                 if push_event(kind, idx):
