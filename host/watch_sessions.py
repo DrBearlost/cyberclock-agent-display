@@ -152,9 +152,15 @@ def title_poller() -> None:
             assert proc.stderr is not None
             for line in proc.stderr:
                 t = line.strip()
-                if t:
-                    _title_cache["title"] = t
-                    _title_cache["at"] = time.time()
+                if not t:
+                    continue
+                # 窗口标题是 "<会话名> — DeepSeek Harness"，要切掉后缀才能和会话名比对
+                for sep in ("\u2014", " - ", " — "):
+                    if sep in t:
+                        t = t.split(sep)[0].strip()
+                        break
+                _title_cache["title"] = t
+                _title_cache["at"] = time.time()
             proc.wait()
         except Exception as e:  # noqa: BLE001
             log(f"标题轮询异常: {e}")
@@ -851,6 +857,8 @@ def main() -> None:
                         log(f"切走   {_prev_viewing[:16]} → 已读，绿点熄灭")
                     else:
                         log(f"切走   {_prev_viewing[:16]} → 已读（当前是 {_st.get('posted') or '无'}，不动灯）")
+            if viewing:
+                log(f"正在看 {viewing[:20]}")
             _prev_viewing = viewing
         for st in _sessions.values():
             if viewing and st.get("title") == viewing:
