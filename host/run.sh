@@ -2,7 +2,12 @@
 # launchd 入口：用 pid 文件管理子进程，避免 pkill 误杀
 P=/Users/mike/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/bin/python3
 # 设备 IP 变了就改这里（或在 ~/.dsh/agent-clock/env 里覆盖）
-[ -f "$(dirname "$0")/env" ] && . "$(dirname "$0")/env"
+# 用 set -a 把 env 里的所有变量都导出，否则 CLOCK_FALLBACK 传不进子进程
+if [ -f "$(dirname "$0")/env" ]; then
+  set -a
+  . "$(dirname "$0")/env"
+  set +a
+fi
 : "${CLOCK_HOST:=192.168.1.98}"
 export CLOCK_HOST
 D=$HOME/.dsh/agent-clock

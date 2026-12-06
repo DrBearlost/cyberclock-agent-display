@@ -180,7 +180,16 @@ macOS 想开机自启，用 `host/run.sh` + 一个 LaunchAgent（见 `host/com.m
 CLOCK_HOST=cyberclock.local CLOCK_FALLBACK=192.168.1.98 python3 statusd.py --daemon
 ```
 
-也可以写进 `~/.dsh/agent-clock/env`（`run.sh` 会自动 source）。
+也可以写进 `~/.dsh/agent-clock/env`（`run.sh` 会自动 source，并把里面所有变量导出给两个服务）：
+
+```bash
+# ~/.dsh/agent-clock/env
+CLOCK_HOST=cyberclock.local        # 优先：mDNS 名，IP 变了也不用改
+CLOCK_FALLBACK=192.168.1.72        # 兜底：可以写多个，逗号分隔
+```
+
+设备 DHCP 换了地址时，先改这里的 `CLOCK_FALLBACK`；`CLOCK_HOST` 的 mDNS 解析不到时，
+中继和 watcher 都会自动退到 fallback 上（watcher 还会记住能通的那个地址）。
 
 ### 6.（可选）接 DSH 的审批事件
 
@@ -316,6 +325,10 @@ curl "http://$CLOCK/ack"                              # 全灭
 | **明明在跑却显示绿点** | 曾以为每个工具后都有 `turn/end`，加了观察期 | 实测 `turn/end` 每轮一次；现在用"turn 是否进行中"判定，与边栏一致 |
 | **橙点一直闪，答完也不消失** | 在界面里点选答案后，答案走 `agent/inbox/spliced`（不是 `tool/result`），未解除提问态 | 把 `agent/inbox/spliced` 也当作"已回答"信号 |
 | 熄灭失败后点仍亮着 | `/ack` 超时但本地记成"已熄灭"，不再重试 | 熄灭也重试 3 次，只有确认成功才更新记录 |
+| **灯突然全灭，中继日志一片 `dot FAILED`** | 设备 DHCP 换了地址（`192.168.1.98` → `192.168.1.72`），中继还拿着老地址 | `~/.dsh/agent-clock/env` 里改 `CLOCK_FALLBACK`；`cyberclock.local` 也要能解析（`python3 -c "import socket;print(socket.gethostbyname('cyberclock.local'))"`） |
+| 改了 `env` 里的地址却不生效 | `run.sh` 只 `export` 了 `CLOCK_HOST`，`CLOCK_FALLBACK` 没进子进程 | `run.sh` 用 `set -a` 把 env 里的变量全部导出 |
+| 换了个 WiFi 后连不上灯 | 电脑不在灯所在的网段（灯只连 `DrBearlost`），且 FlClash 的 TUN 会把 `192.168.x` 吞进隧道 | 切回 `DrBearlost`；代理里给 `192.168.0.0/16` 加直连/排除路由 |
+| 设备改了 IP，watcher 也不认新地址 | watcher 只用 `CLOCK_HOST`，没有 fallback | watcher 也会按 `CLOCK_FALLBACK` 依次兜底，并记住能通的那个地址 |
 
 ---
 

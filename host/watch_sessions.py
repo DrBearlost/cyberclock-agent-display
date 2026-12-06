@@ -60,13 +60,33 @@ def log(msg: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
 
+def clock_hosts():
+    """设备地址列表：先用 CLOCK_HOST（一般是 mDNS 名），再按 CLOCK_FALLBACK 依次兜底。"""
+    hosts = [os.environ.get("CLOCK_HOST", "192.168.1.98")]
+    for extra in os.environ.get("CLOCK_FALLBACK", "").split(","):
+        extra = extra.strip()
+        if extra and extra not in hosts:
+            hosts.append(extra)
+    return hosts
+
+
+_CLOCK_HOST_CACHE = {"host": None}
+
+
 def clock_get(path: str, timeout: float = 5.0):
-    try:
-        with urllib.request.urlopen(f"http://{os.environ.get('CLOCK_HOST','192.168.1.98')}{path}",
-                                    timeout=timeout) as r:
-            return r.read().decode("utf-8", "replace")
-    except Exception:
-        return None
+    """依次尝试各个地址；成功的那个会被记住，后续调用直接走它。"""
+    hosts = clock_hosts()
+    cached = _CLOCK_HOST_CACHE.get("host")
+    if cached and cached in hosts:
+        hosts = [cached] + [h for h in hosts if h != cached]
+    for host in hosts:
+        try:
+            with urllib.request.urlopen(f"http://{host}{path}", timeout=timeout) as r:
+                _CLOCK_HOST_CACHE["host"] = host
+                return r.read().decode("utf-8", "replace")
+        except Exception:
+            continue
+    return None
 
 
 def push_event(kind: str, slot: int, text: str = "") -> bool:
