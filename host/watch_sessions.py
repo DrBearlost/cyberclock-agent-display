@@ -29,6 +29,15 @@ SESSIONS = os.path.expanduser("~/.dsh/sessions")
 LOG_DIR = os.path.expanduser("~/.dsh/agent-clock")
 STATUS = os.environ.get("STATUSD_URL", "http://127.0.0.1:7878")
 MAX_SLOTS = 8
+# 留给外部来源的槽位（MCode 桌面状态灯桥接）：不分配、不对账、不熄灭
+# 可用环境变量 RESERVED_SLOTS 覆盖，逗号分隔，默认把第 5–8 颗留给 MCode
+RESERVED_SLOTS = {
+    int(x) for x in os.environ.get("RESERVED_SLOTS", "4,5,6,7").split(",")
+    if x.strip().lstrip("-").isdigit()
+}
+DSH_SLOTS = MAX_SLOTS - len(RESERVED_SLOTS)
+# HIDE_WORKING=1 → 只在"等你(橙)"和"完成待看(绿)"时点亮，纯在跑不亮（更安静）
+HIDE_WORKING = os.environ.get("HIDE_WORKING", "0") == "1"
 RECENT_S = 1800          # 只看 30 分钟内动过的会话
 TAIL_LINES = 200
 WORKSPACE_JSON = os.path.expanduser("~/.dsh/storages/workspace.json")
@@ -356,6 +365,12 @@ def compute_state(st: dict) -> str:
 
     act = st.get("last_act", 0.0)
     end = st.get("last_end", 0.0)
+
+    if HIDE_WORKING:
+        # 安静模式：只关心"等你"和"完成待看"
+        if end and end >= act:
+            return "done" if now - end < DONE_WINDOW else ""
+        return ""
 
     if st.get("turn_open"):
         # 安全阀：一轮挂了超过 10 分钟没有动静，视为异常结束
@@ -796,9 +811,15 @@ def main() -> None:
 
     log(f"监听所有会话：{SESSIONS}（近 {RECENT_S//60} 分钟内有改动）")
     threading.Thread(target=title_poller, daemon=True).start()
-    # 启动时先清空所有槽位，避免上一轮遗留的点假装还在工作
-    if clock_get("/ack") is not None:
-        log("启动清理：槽位已全部熄灭")
+    # 启动时先清空 DSH 自己的槽位，避免上一轮遗留的点假装还在工作
+    # RESERVED_SLOTS 留给外部来源，不动它
+    _cleared = 0
+    for _slot in range(MAX_SLOTS):
+        if _slot in RESERVED_SLOTS:
+            continue
+        if clear_slot(_slot):
+            _cleared += 1
+    log(f"启动清理：DSH 槽位已熄灭 {_cleared} 颗（保留 {sorted(RESERVED_SLOTS)}）")
     first = True
 
     while True:
@@ -876,7 +897,7 @@ def main() -> None:
 
         # ---- 分配槽位（紧凑：永远从 0 开始连续，前面空了自动补位）----
         desired = []
-        for idx, (p, st) in enumerate(active[:MAX_SLOTS]):
+        for idx, (p, st) in enumerate(active[:DSH_SLOTS]):
             desired.append((idx, p, st))
 
         for idx, p, st in desired:
@@ -905,6 +926,8 @@ def main() -> None:
         mask = device_dots()
         if mask is not None:
             for slot in range(MAX_SLOTS):
+                if slot in RESERVED_SLOTS:
+                    continue                   # 留给外部来源（见 RESERVED_SLOTS）
                 if mask[slot] and slot not in want:
                     if clear_slot(slot):          # 熄灭多出来的（含外部点亮的）
                         _slot_owner[slot] = None
