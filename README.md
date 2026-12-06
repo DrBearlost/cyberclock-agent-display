@@ -224,6 +224,31 @@ CLOCK_HOST=cyberclock.local CLOCK_FALLBACK=192.168.1.98 python3 statusd.py --dae
 > 顺带发现：`dsh-plugin-notify-sound` 也注入了同一个不存在的包 `@deepseek-ai/dsh-client-runtime`，
 > 它的客户端半体大概同样从未生效。
 
+### 7. 接入 MCode（MiniMax Code）
+
+`mcode/` 是 **MiniMax Code** 的本地插件，把同一套状态机搬到了 MCode 上：
+
+```bash
+cp -R mcode ~/.minimax/plugins/desk-status-light-bridge   # 目录名 = 插件名
+```
+
+MCode 会自动扫描并默认启用。DSH 侧靠订阅运行时事件，MCode 没有事件总线，所以这里用 **Hook 事件**
+把状态机重建了一遍：
+
+| 灯 | MCode Hook | 含义 |
+| --- | --- | --- |
+| 红（呼吸） | `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `SubagentStart` / `SubagentStop` | 会话在跑任务 |
+| 橙（硬闪） | `PermissionRequest` / `PreToolUse`（`tool_name=ask_user`） | 需要你介入 |
+| 绿（常亮） | `Stop` | 任务结束，等你查看 |
+| 熄灭 | `SessionStart(source=resume)` / `SessionEnd` | 已查看或会话结束 |
+
+**两边怎么共存**：设备一共 8 颗点，这块屏上的 8 颗点被切成两半——DSH 用 0–3，MCode 用 4–7。
+`host/watch_sessions.py` 里新增了 `RESERVED_SLOTS`（默认 `4,5,6,7`）：DSH 最多用 4 颗点，
+对账和启动清理都跳过预留槽位，否则 MCode 的点会被 watcher 当成"多出来的亮点"清掉。
+
+MCode 侧每个会话占一颗点，点不够时按 **橙 > 绿 > 红** 保留最需要你注意的会话。
+细节见 [`mcode/README.md`](mcode/README.md)。
+
 ---
 
 ## 五、API（给想自己接的人）
@@ -307,6 +332,7 @@ curl "http://$CLOCK/ack"                              # 全灭
 │   ├── run.sh                一起拉起
 │   └── com.mike.agent-clock.plist   LaunchAgent 模板
 ├── plugin/                   DSH 插件（Host + Client 两半，可选）
+├── mcode/                    MCode 插件（Hook 事件 → 状态点，每个会话一颗）
 ├── tools/
 │   ├── flash-serial.sh       USB 串口刷写（推荐）
 │   ├── flash-clock.sh        OTA 刷写（备用，会卡）

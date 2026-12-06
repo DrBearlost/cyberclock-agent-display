@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "name": "desk-status-light-bridge",
+  "displayName": "桌面状态灯桥接",
+  "version": "1.2.0",
+  "description": "把 MCode 的会话状态映射到桌面状态灯：运行中亮红灯，需要你审批或提问时橙点硬闪，任务结束待查看亮绿灯。",
+  "author": "Deng Yu",
+  "icon": "icon.png",
+  "darkIcon": "icon-dark.png",
+  "category": "Productivity",
+  "exampleQueries": [
+    "检查桌面状态灯桥接插件是否已启用"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": [],
+  "hooks": [
+    "hooks/hooks.json"
+  ]
+}
