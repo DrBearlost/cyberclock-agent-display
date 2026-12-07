@@ -28,6 +28,7 @@ from urllib.parse import parse_qs
 HERE = os.path.dirname(os.path.abspath(__file__))
 BITS = [0] * 8
 COLORS = [""] * 8
+BLINK = [0] * 8
 STEPS = []
 
 
@@ -67,6 +68,7 @@ class FakeDevice(BaseHTTPRequestHandler):
             if 0 <= idx < 8:
                 BITS[idx] = 1
                 COLORS[idx] = q.get("color", [""])[0]
+                BLINK[idx] = int(q.get("blink", ["0"])[0] or 0)
             self._json({"ok": True})
             return
         if path == "/ack":
@@ -123,6 +125,7 @@ def main():
         "CLOCK_PORT": str(dev_port),
         "CLOCK_FALLBACK": "",
         "STATUSD_STATE_FILE": state_file,
+        "MCODE_PLUGIN_STATE": os.path.join("/tmp", "statusd_selftest_mcode_state.json"),
     })
     proc = subprocess.Popen([sys.executable, os.path.join(HERE, "statusd.py")], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -153,7 +156,8 @@ def main():
         took = wait_bits(4, 1, 10)
         check("设备重启（点阵清零）后自动补亮", took is not None, str(took))
 
-        http_json(base + "/event", {"kind": "idle", "slot": 4})
+        # 会话级的熄点要带 session（不带 session 的 slot 事件是 DSH 那一路）
+        http_json(base + "/event", {"kind": "idle", "session": "s1"})
         took = wait_bits(4, 0, 10)
         check("idle 事件熄灭槽位 4", took is not None, str(took))
 
@@ -172,6 +176,35 @@ def main():
         check("/dots 返回设备真实点阵", d.get("dots") == "".join(str(b) for b in BITS), str(d))
 
         check("期望状态已落盘（重启不灭灯）", os.path.exists(state_file), state_file)
+
+        # 10) 会话级事件：自动分配槽位，一个会话一颗点
+        http_json(base + "/event", {"kind": "working", "session": "m1"})
+        took = wait_bits(4, 1, 6)
+        check("会话事件自动占一颗点（slot 4）", took is not None, str(took))
+        http_json(base + "/event", {"kind": "working", "session": "m2"})
+        took = wait_bits(5, 1, 6)
+        check("第二个会话占另一颗点（slot 5）", took is not None, str(took))
+        st = http_json(base + "/state")
+        assign = st.get("assign", {})
+        slots = list(assign.values())
+        check("一个会话只有一颗点", len(set(slots)) == len(slots), str(assign))
+        check("槽位都落在 MCode 预留区", all(s >= 4 for s in slots), str(slots))
+
+        # 11) 审批优先：橙点硬闪
+        http_json(base + "/event", {"kind": "approval", "session": "m3"})
+        time.sleep(3)
+        st = http_json(base + "/state")
+        check("审批会话也拿到槽位", "m3" in st.get("assign", {}), str(st.get("assign")))
+        check("审批点为硬闪（blink=1）", any(b == 1 for b in BLINK), str(BLINK))
+
+        # 12) idle 让出：会话释放它的点
+        st = http_json(base + "/state")
+        m1_slot = st.get("assign", {}).get("m1")
+        http_json(base + "/event", {"kind": "idle", "session": "m1"})
+        took = wait_bits(m1_slot, 0, 8) if m1_slot is not None else None
+        check("idle 后会话让出点", took is not None, str(took))
+        st = http_json(base + "/state")
+        check("让出后会话不再占槽位", "m1" not in st.get("assign", {}), str(st.get("assign")))
 
     finally:
         proc.terminate()

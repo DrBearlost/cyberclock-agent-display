@@ -203,7 +203,10 @@ CLOCK_FALLBACK=192.168.1.72        # 兜底：可以写多个，逗号分隔
 > 4. **状态落盘** —— "应该亮什么"写在 `~/.dsh/agent-clock/state.json`，
 >    中继自己重启（launchd 拉起、系统更新、崩溃）后能接着上一轮继续亮，不会因为重启而灭灯；
 > 5. **崩溃自恢复** —— launchd 的 KeepAlive 只管 `run.sh` 本身，
->    `run.sh` 每 5 秒检查一次 statusd / watcher，掉了就重新拉起来。
+>    `run.sh` 每 5 秒检查一次 statusd / watcher，掉了就重新拉起来；
+> 6. **槽位统一分配** —— MCode 的会话状态由中继分配槽位（默认第 5–8 颗），
+>    一个会话一颗点、位置粘住不乱跳；中继还会直接读插件写的会话表兜底，
+>    MCode 的 Hook 派发偶尔失败时，灯也不会少一颗。
 >
 > `watch_sessions.py`（DSH 侧）和 `mcode/` 插件（MCode 侧）都只跟 `statusd` 说话，不再自己连设备。
 > 这顺带解决了一个老毛病：ESP8266 的 HTTP 服务是单连接的，watcher 每秒轮询 + 中继推送同时抢它，
@@ -278,6 +281,9 @@ MCode 会自动扫描并默认启用。DSH 侧靠订阅运行时事件，MCode �
 | 橙（硬闪） | `PermissionRequest` / `PreToolUse`（`tool_name=ask_user`） | 需要你介入 |
 | 绿（常亮） | `Stop` | 任务结束，等你查看 |
 | 熄灭 | `SessionStart(source=resume)` / `SessionEnd` | 已查看或会话结束 |
+
+> 槽位由中继统一分配（插件只上报"这个会话什么状态"）：一个会话一颗点、位置粘住不乱跳。
+> 中继还会直接读插件写的会话表兜底 —— MCode 的 Hook 派发偶尔失败时，灯也不会少一颗。
 
 **两边怎么共存**：设备一共 8 颗点，这块屏上的 8 颗点被切成两半——DSH 用 0–3，MCode 用 4–7。
 `host/watch_sessions.py` 里新增了 `RESERVED_SLOTS`（默认 `4,5,6,7`）：DSH 最多用 4 颗点，

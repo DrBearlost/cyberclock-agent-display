@@ -6,9 +6,11 @@
  *   运行中（红）        UserPromptSubmit / PreToolUse / PostToolUse / SubagentStart / SubagentStop
  *   需要你介入（橙硬闪） PermissionRequest（工具待审批）/ PreToolUse 且 tool_name=ask_user（agent 提问）
  *   结束待查看（绿）    Stop
- *   已查看 / 会话结束   SessionStart(source=resume) / SessionEnd → 该会话让出它的点
+ *   已查看 / 会话结束   SessionStart(source=resume) / SessionEnd → 让出这颗点
  *
- * 每个会话占一颗点，槽位固定不乱跳；点不够时按 橙 > 绿 > 红 保留最需要你注意的会话。
+ * 槽位由中继（statusd）统一分配：一个会话一颗点，位置粘住不乱跳。
+ * 这里只报告"我这个会话现在什么状态" —— 插件自己算槽位的话，多个会话
+ * （甚至同一插件的多个版本）会各算各的、互相抢点，灯就乱了。
  *
  * 约定：只做旁路观察。永远不写 stdout、永远以 0 退出，不影响 MCode 的任何决定。
  */
@@ -21,29 +23,15 @@ function num(value, fallback) {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-function parseSlots() {
-  const raw = process.env.STATUS_LIGHT_SLOTS;
-  const list = String(raw ?? '')
-    .split(',')
-    .map((part) => Number.parseInt(part.trim(), 10))
-    .filter((value) => Number.isInteger(value) && value >= 0 && value <= 7);
-  const unique = [...new Set(list)];
-  if (unique.length > 0) return unique;
-  const single = num(process.env.STATUS_LIGHT_SLOT, -1);
-  return single >= 0 && single <= 7 ? [single] : [4, 5, 6, 7];
-}
-
 const STATUSD_URL = process.env.STATUS_LIGHT_URL || 'http://127.0.0.1:7878';
-const SLOTS = parseSlots();
 const WORKING_TTL_S = num(process.env.STATUS_LIGHT_WORKING_TTL, 600);
 const DONE_TTL_S = num(process.env.STATUS_LIGHT_DONE_TTL, 300);
-const REFRESH_S = 30;
 const TIMEOUT_MS = 1500;
 const DATA_DIR = process.env.PLUGIN_DATA || '';
 const STATE_FILE = DATA_DIR ? join(DATA_DIR, 'pending.json') : '';
 
-// 抢点优先级：需要介入 > 结束待查看 > 运行中
-const RANK = { approval: 3, question: 3, done: 2, working: 1 };
+// 已知状态（清理时用）
+const KINDS = { approval: 1, question: 1, done: 1, working: 1 };
 
 function readStdin() {
   try {
@@ -63,16 +51,15 @@ function parseInput(raw) {
 }
 
 function loadState() {
-  if (!STATE_FILE) return { sessions: {}, slots: {} };
+  if (!STATE_FILE) return { sessions: {} };
   try {
     const raw = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-    if (!raw || typeof raw !== 'object') return { sessions: {}, slots: {} };
+    if (!raw || typeof raw !== 'object') return { sessions: {} };
     const sessions =
       raw.sessions && typeof raw.sessions === 'object' ? raw.sessions : {};
-    const slots = raw.slots && typeof raw.slots === 'object' ? raw.slots : {};
-    return { sessions: sessions, slots: slots };
+    return { sessions: sessions };
   } catch {
-    return { sessions: {}, slots: {} };
+    return { sessions: {} };
   }
 }
 
@@ -88,7 +75,7 @@ function saveState(state) {
   }
 }
 
-function post(kind, text, dur, slot) {
+function post(kind, text, sessionId, atMs) {
   return new Promise((resolve) => {
     let url;
     try {
@@ -101,14 +88,13 @@ function post(kind, text, dur, slot) {
       resolve(false);
       return;
     }
-    // session / at 一起带上：中继据此判断状态是否过期，并在设备掉线、重启时自动补推
+    // session：这个点属于谁。at：它最后有动静的时间（不是"现在"），
+    // 中继据此算 TTL —— 安静下来的会话会自己熄灭，不会被别人有动静就续命。
     const body = JSON.stringify({
       kind: kind,
       text: text || '',
-      slot: slot,
-      dur: dur,
-      session: session,
-      at: now
+      session: sessionId || '',
+      at: atMs || Date.now()
     });
     const req = request(
       {
@@ -143,7 +129,13 @@ const now = Date.now();
 
 const state = loadState();
 const sessions = state.sessions;
-const lit = state.slots;
+
+// 让出这颗点的会话（结束 / 看过了 / 过期）
+const released = [];
+function release(id) {
+  delete sessions[id];
+  released.push(id);
+}
 
 function mark(kind, text) {
   sessions[session] = { kind: kind, text: text, at: now };
@@ -169,17 +161,17 @@ if (event === 'PermissionRequest') {
 } else if (event === 'SessionStart') {
   // 打开 / 恢复这个会话 = 已经看到了，结束待查看的绿点不再需要
   if (String(input.source || '') === 'resume') {
-    delete sessions[session];
+    release(session);
   }
 } else if (event === 'SessionEnd') {
-  delete sessions[session];
+  release(session);
 }
 
-// 过期清理：运行中与结束待查看都会自己熄灭（见下面的 dur），审批 / 提问一直等到你处理
+// 过期清理：运行中与结束待查看都会自己熄灭（TTL 与中继保持一致）
 for (const key of Object.keys(sessions)) {
   const entry = sessions[key];
-  if (!entry || typeof entry.at !== 'number' || !(entry.kind in RANK)) {
-    delete sessions[key];
+  if (!entry || typeof entry.at !== 'number' || !(entry.kind in KINDS)) {
+    release(key);
     continue;
   }
   const ttl =
@@ -189,74 +181,20 @@ for (const key of Object.keys(sessions)) {
         ? DONE_TTL_S * 1000
         : Number.POSITIVE_INFINITY;
   if (now - entry.at > ttl) {
-    delete sessions[key];
+    release(key);
   }
 }
 
-// 选出该占点的会话：优先级高的优先；已经在点上的会话不换位置
-const active = Object.entries(sessions)
-  .map(([id, entry]) => ({ id: id, kind: entry.kind, text: entry.text, at: entry.at }))
-  .sort((a, b) => RANK[b.kind] - RANK[a.kind] || b.at - a.at);
-const winners = active.slice(0, SLOTS.length);
-const winnerIds = new Set(winners.map((w) => w.id));
+// 先通知中继：这些会话让出它们的点
+await Promise.all(released.map((id) => post('idle', '', id, now)));
 
-const owner = {};
-// taken：已经被占掉的会话。一个会话只能占一颗点 —— 否则同一个会话
-// 会同时占住好几颗点，别的会话反而一颗都没有。
-const taken = new Set();
-for (const slot of SLOTS) {
-  const key = String(slot);
-  const info = lit[key];
-  if (info && typeof info.session === 'string' && winnerIds.has(info.session) && !taken.has(info.session)) {
-    owner[key] = info.session;
-    taken.add(info.session);
-  }
-}
-for (const w of winners) {
-  if (taken.has(w.id)) continue;
-  const free = SLOTS.find((slot) => !(String(slot) in owner));
-  if (free === undefined) break;
-  owner[String(free)] = w.id;
-  taken.add(w.id);
-}
-
-// 先熄灭不该亮的点，再点亮 / 更新该亮的点
-const toAck = SLOTS.filter((slot) => !(String(slot) in owner) && lit[String(slot)]);
-const ackResults = await Promise.all(
-  toAck.map((slot) => post('idle', '', 0, slot).then((ok) => ({ slot: slot, ok: ok }))),
+// 再把每个会话当前状态报上去。每次都报全 —— 中继丢过状态（重启、清空文件）
+// 时，下一次 hook 就自动补上，不用人工干预。
+await Promise.all(
+  Object.entries(sessions).map(([id, entry]) =>
+    post(entry.kind, entry.text, id, entry.at).then((ok) => ({ id: id, ok: ok })),
+  ),
 );
-for (const result of ackResults) {
-  if (result.ok) {
-    delete lit[String(result.slot)];
-  }
-}
-
-const pushes = [];
-for (const slot of SLOTS) {
-  const key = String(slot);
-  const id = owner[key];
-  if (!id) continue;
-  const entry = sessions[id];
-  const prev = lit[key];
-  const changed = !prev || prev.kind !== entry.kind || prev.session !== id;
-  // 橙 / 红需要保鲜（设备可能重启或漏推）；绿点只推一次，由设备按 dur 自己熄灭
-  const refreshDue =
-    entry.kind !== 'done' && prev && now - (typeof prev.at === 'number' ? prev.at : 0) > REFRESH_S * 1000;
-  if (!changed && !refreshDue) continue;
-  const dur = entry.kind === 'working' ? WORKING_TTL_S : entry.kind === 'done' ? DONE_TTL_S : 0;
-  pushes.push(
-    post(entry.kind, entry.text, dur, slot).then((ok) => ({
-      slot: slot,
-      ok: ok,
-      record: { session: id, kind: entry.kind, at: now },
-    })),
-  );
-}
-for (const result of await Promise.all(pushes)) {
-  if (result.ok) {
-    lit[String(result.slot)] = result.record;
-  }
-}
 
 saveState(state);
 process.exit(0);

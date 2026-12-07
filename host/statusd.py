@@ -5,11 +5,16 @@ statusd.py —— Agent 状态 → Cyber clock 显示屏 的中继（唯一直�
 设计目标：任何会"产生事件"的东西（DSH 的 watcher、MCode 的插件、shell 脚本、cron、curl）
 都只需要 POST 一条 JSON 到 127.0.0.1:7878，屏幕由这里统一负责"怎么显示"。
 
-三个职责：
-  1. 中继：把事件映射成设备上的状态点（颜色 + 节奏）。
+五个职责：
+  1. 中继：把事件映射成设备上的状态点（颜色 + 节奏）。事件接口**只记状态、立即返回**，
+     点灯交给对账线程 —— 设备忙或掉线时不会把发送方拖到超时，事件也就不会丢。
   2. 自愈：每 2 秒读一次设备实际点阵，和"应该亮的"逐槽比对，不一致就补推。
      设备重启、WiFi 抖动、IP 变了、推送失败过一次 —— 都能自己恢复。
   3. 找设备：连不上就扫本机 LAN，认领 /status 里带 dots 的那台，缓存地址。
+  4. 状态落盘：期望状态写在 state.json，中继自己重启后接着亮，不会灭灯。
+  5. 槽位分配：**只有这里**决定"哪个会话占哪颗点"，一个会话一颗点、位置粘住不乱跳。
+     插件只报告"我这个会话现在什么状态"，不自己算槽位 ——
+     否则多个会话（甚至同一插件的多个版本）各算各的，会互相抢点。
 
 接口:
     POST /event  {"kind":"approval|question|working|done|idle|say",
@@ -17,7 +22,7 @@ statusd.py —— Agent 状态 → Cyber clock 显示屏 的中继（唯一直�
                   "color":"FFC800",    # 可选，六位十六进制
                   "dur":0,            # 可选，0=常驻（直到下一条），>0=秒
                   "slot":7,           # 可选，第几颗状态点（0-7），默认 0
-                  "session":"...",    # 可选，带了才算"会话状态"，才受 TTL 约束
+                  "session":"...",    # 可选，带了 = 会话级状态，槽位由这里分配
                   "at":1700000000000} # 可选，事件发生时间（毫秒），默认现在
     GET  /state                            # 当前状态（JSON）
     GET  /dots                             # 设备实际点阵（JSON）
@@ -31,6 +36,10 @@ statusd.py —— Agent 状态 → Cyber clock 显示屏 的中继（唯一直�
     done      → 绿色常亮   干完了，等你看
     error     → 红色硬闪
     idle      → 熄灭
+
+两类事件的区别：
+    带 session → MCode 侧：记成"会话状态"，槽位由这里分配（默认用第 5–8 颗）。
+    不带 session → DSH 侧：事件自带 slot，直接落到那一颗。
 """
 
 import argparse
@@ -53,6 +62,24 @@ CLOCK_PORT = int(os.environ.get("CLOCK_PORT", "80"))
 BIND = ("127.0.0.1", int(os.environ.get("STATUSD_PORT", "7878")))
 LOG_DIR = os.path.expanduser("~/.dsh/agent-clock")
 STATE_FILE = os.environ.get("STATUSD_STATE_FILE", os.path.join(LOG_DIR, "state.json"))
+
+# MCode 侧（会话级事件）可用的槽位；DSH 侧用前面几颗
+MCODE_SLOTS = sorted({
+    int(x) for x in os.environ.get("MCODE_SLOTS", "4,5,6,7").split(",")
+    if x.strip().lstrip("-").isdigit()
+})
+# STRICT=1：拒绝"带 slot、不带 session"的事件落到 MCode 的几颗点上。
+# 默认关闭 —— 老版本插件还在跑时，拒掉它们的灯会突然全灭；等所有会话都换成
+# 新版插件后，可以打开这个开关彻底断掉旧格式。
+MCODE_SLOTS_STRICT = os.environ.get("MCODE_SLOTS_STRICT", "0") == "1"
+
+# MCode 插件写的会话表（只读）。MCode 的 hook 派发偶尔会失败
+# （日志里能看到 HOOK_INVALID_INPUT / HOOK_ABORTED），事件一丢灯就少一颗；
+# 这里直接读那份会话表兜底，灯不会因为一次 hook 失败就灭。
+MCODE_STATE_FILE = os.environ.get(
+    "MCODE_PLUGIN_STATE",
+    os.path.expanduser("~/.minimax/v2/plugin-data/hooks/desk-status-light-bridge/pending.json"),
+)
 
 # 状态点 TTL（秒）。只对"带 session 的事件"生效 —— MCode 的会话状态；
 # DSH 的 watcher 事件不带 session，由它自己发 idle 来收尾，不受这里约束。
@@ -77,6 +104,9 @@ DOT = {
     "error": ("FF0000", 4, True, 0),
 }
 
+# 抢点优先级：需要你介入 > 结束待查看 > 运行中
+RANK = {"approval": 3, "question": 3, "done": 2, "working": 1}
+
 # 设备访问：永远直连，不经过任何本地代理
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -85,8 +115,12 @@ _dev = {"host": None, "found_at": 0.0, "slow": set()}
 _scan_lock = threading.Lock()
 _last_scan = {"at": 0.0}
 
-# 每个槽位"应该是什么"：slot -> {kind,text,dur,at,session,color}
+# DSH 侧：事件自带 slot，直接落到那一颗。slot -> {kind,text,dur,at,color}
 _desired = {}
+# MCode 侧：会话状态。session -> {kind,text,at}
+_sessions = {}
+# MCode 侧：会话占的槽位。session -> slot（粘住不乱跳）
+_assign = {}
 # 每颗点最后一次成功推送的内容，用来判断要不要补推
 _pushed = {}
 _lock = threading.Lock()
@@ -118,7 +152,12 @@ def save_desired() -> None:
     """
     try:
         with _lock:
-            data = {str(k): v for k, v in _desired.items()}
+            data = {
+                "v": 2,
+                "slots": {str(k): v for k, v in _desired.items()},
+                "sessions": {str(k): v for k, v in _sessions.items()},
+                "assign": {str(k): v for k, v in _assign.items()},
+            }
         # tmp 文件名必须唯一：多线程同时落盘时共用一个名字会互相把对方的文件搬走
         tmp = f"{STATE_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -140,17 +179,46 @@ def load_desired() -> None:
         return
     if not isinstance(data, dict):
         return
-    with _lock:
+
+    slots = data.get("slots") or {}
+    sessions = data.get("sessions") or {}
+    assign = data.get("assign") or {}
+    # 老版本（v1）直接把 slot -> 条目平铺在顶层；其中带 session 的其实是
+    # "会话状态"，要迁到会话表里（否则会留下没人认领的幽灵点）。
+    if "slots" not in data and "sessions" not in data:
         for k, v in data.items():
+            if not isinstance(v, dict):
+                continue
+            if v.get("session"):
+                sessions.setdefault(str(v["session"]), {
+                    "kind": v.get("kind"), "text": v.get("text", ""), "at": v.get("at", time.time()),
+                })
+            else:
+                slots.setdefault(k, v)
+    with _lock:
+        for k, v in slots.items():
             try:
                 slot = int(k)
             except (TypeError, ValueError):
                 continue
             if not (0 <= slot <= 7) or not isinstance(v, dict) or "kind" not in v:
                 continue
+            if slot in MCODE_SLOTS:
+                # 旧插件格式留下的幽灵条目：这几颗点现在只归会话分配
+                continue
             v.setdefault("at", time.time())
             _desired[slot] = v
-    log(f"恢复上轮状态：{sorted(_desired)}")
+        for k, v in sessions.items():
+            if not isinstance(v, dict) or "kind" not in v:
+                continue
+            v.setdefault("at", time.time())
+            _sessions[str(k)] = v
+        for k, v in assign.items():
+            try:
+                _assign[str(k)] = int(v)
+            except (TypeError, ValueError):
+                continue
+    log(f"恢复上轮状态：DSH 槽位 {sorted(_desired)}，MCode 会话 {len(_sessions)} 个")
 
 
 def device_hosts():
@@ -318,19 +386,16 @@ def clock_clear(retries: int = 3) -> bool:
     return False
 
 
-def short(detail: str, limit: int = 40) -> str:
-    """把详情压成适合滚动的一行：去掉换行与多余空白，限长。"""
-    s = re.sub(r"\s+", " ", detail or "").strip()
-    return s[:limit]
-
-
 def apply_event(kind: str, detail: str = "", color: str | None = None,
                 dur: int | None = None, slot: int = 0, session: str | None = None,
                 at: float | None = None) -> dict:
     """登记一个事件。
 
-    除 \"say\"（一次性文字）外，这里**不直接访问设备**：只把"这颗点应该是什么"记下来，
+    除 \"say\"（一次性文字）外，这里**不直接访问设备**：只把状态记下来，
     真正点灯交给对账线程。这样设备变慢或掉线时，HTTP 请求不会被设备 I/O 卡住。
+
+    带 session 的事件 = 会话级状态（MCode 侧）：槽位由这里统一分配。
+    不带 session 的事件 = 槽位级状态（DSH 侧）：直接落到事件自带的 slot。
     """
     kind = (kind or "").strip().lower()
 
@@ -340,6 +405,8 @@ def apply_event(kind: str, detail: str = "", color: str | None = None,
         ok = clock_push(detail or " ", c, d)
         return {"ok": ok, "kind": kind}
 
+    sess = (session or "").strip()
+
     with _live_lock:
         prev = _live["kind"]
         _live["kind"] = kind
@@ -347,22 +414,125 @@ def apply_event(kind: str, detail: str = "", color: str | None = None,
         if prev != kind:
             _live["since"] = time.time()
 
-    with _lock:
-        if kind in ("idle", "ack"):
-            # 注意：slot=0 是合法槽位，不能用真值判断，否则会清掉全部点
-            _desired.pop(slot, None)
-        else:
-            _desired[slot] = {
-                "kind": kind,
-                "text": detail,
-                "dur": dur,
-                "color": color,
-                "session": session,
-                "at": at if at is not None else time.time(),
-            }
-    save_desired()
+    changed = False
+    if sess:
+        # 会话级：记"这个会话现在什么状态"，槽位稍后统一分配
+        with _lock:
+            if kind in ("idle", "ack"):
+                changed = _sessions.pop(sess, None) is not None
+                _assign.pop(sess, None)
+            else:
+                entry = {
+                    "kind": kind,
+                    "text": detail,
+                    "at": at if at is not None else time.time(),
+                }
+                changed = _sessions.get(sess) != entry
+                _sessions[sess] = entry
+    else:
+        if slot in MCODE_SLOTS and MCODE_SLOTS_STRICT:
+            # 严格模式：MCode 的这几颗点只归会话分配。旧版插件（带 slot、不带
+            # session）发来的事件忽略掉 —— 否则会留下没人认领的幽灵点。
+            return {"ok": True, "kind": kind, "slot": slot, "ignored": "mcode-slot-reserved"}
+        with _lock:
+            if kind in ("idle", "ack"):
+                # 注意：slot=0 是合法槽位，不能用真值判断，否则会清掉全部点
+                changed = _desired.pop(slot, None) is not None
+            else:
+                entry = {
+                    "kind": kind,
+                    "text": detail,
+                    "dur": dur,
+                    "color": color,
+                    "at": at if at is not None else time.time(),
+                }
+                changed = _desired.get(slot) != entry
+                _desired[slot] = entry
+    if changed:
+        save_desired()
     _wake.set()
     return {"ok": True, "kind": kind, "slot": slot, "queued": True}
+
+
+def poll_mcode_state() -> None:
+    """把 MCode 插件的会话表也当成一份状态源（兜底）。
+
+    插件写 pending.json，中继读它：即使 hook 派发失败了一次，
+    灯上的会话状态也不会丢。合并规则：谁的 at 新用谁。
+    """
+    try:
+        with open(MCODE_STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception:
+        return
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(sessions, dict):
+        return
+    changed = False
+    with _lock:
+        for sid, entry in sessions.items():
+            if not isinstance(entry, dict):
+                continue
+            kind = entry.get("kind")
+            if kind not in ("working", "done", "approval", "question"):
+                continue
+            at = entry.get("at")
+            at = (at / 1000.0) if isinstance(at, (int, float)) and at > 1e12 else time.time()
+            old = _sessions.get(str(sid))
+            if old is None or at > old.get("at", 0):
+                _sessions[str(sid)] = {"kind": kind, "text": entry.get("text", ""), "at": at}
+                changed = True
+    if changed:
+        save_desired()
+
+
+def session_slots(now: float) -> dict:
+    """给 MCode 会话分配槽位：一个会话一颗点，位置粘住不乱跳。
+
+    规则：
+      1. 上一轮已经占着槽位的会话原地保留（不跳来跳去）；
+      2. 剩下的按"需要你注意的程度"（橙 > 绿 > 红）再按最近活跃补空位；
+      3. 超过 TTL 的会话自动让出。
+    """
+    with _lock:
+        sessions = dict(_sessions)
+        assign = dict(_assign)
+
+    live = {}
+    for sid, st in sessions.items():
+        ttl = TTL.get(st.get("kind"))
+        if ttl is not None and now - st.get("at", now) > ttl:
+            continue
+        live[sid] = st
+
+    out = {}
+    used = set()
+    for sid, slot in sorted(assign.items(), key=lambda kv: kv[1]):
+        st = live.get(sid)
+        if st is None or slot in used or slot not in MCODE_SLOTS:
+            continue
+        out[slot] = dict(st, session=sid)
+        used.add(slot)
+
+    order = sorted(live.items(),
+                   key=lambda kv: (-RANK.get(kv[1].get("kind"), 0), -kv[1].get("at", 0)))
+    for sid, st in order:
+        if sid in assign and assign[sid] in out:
+            continue
+        free = [s for s in MCODE_SLOTS if s not in used]
+        if not free:
+            break
+        slot = free[0]
+        out[slot] = dict(st, session=sid)
+        used.add(slot)
+
+    with _lock:
+        _assign.clear()
+        for slot, st in out.items():
+            _assign[st["session"]] = slot
+    return out
 
 
 def desired_state(now: float | None = None) -> dict:
@@ -375,6 +545,8 @@ def desired_state(now: float | None = None) -> dict:
             if ttl is not None and d.get("session") and now - d.get("at", now) > ttl:
                 continue
             out[slot] = dict(d)
+    for slot, d in session_slots(now).items():
+        out[slot] = d
     return out
 
 
@@ -435,6 +607,7 @@ def reconcile_loop():
     while True:
         _wake.clear()
         try:
+            poll_mcode_state()
             reconcile_once()
         except Exception as e:              # noqa: BLE001 - 自愈线程不能死
             log(f"对账异常：{e!r}")
@@ -474,6 +647,9 @@ class Handler(BaseHTTPRequestHandler):
             with _lock:
                 state["desired"] = {str(k): {"kind": v["kind"], "at": v["at"]}
                                     for k, v in _desired.items()}
+                state["sessions"] = {k: {"kind": v["kind"], "at": v["at"]}
+                                     for k, v in _sessions.items()}
+                state["assign"] = dict(_assign)
             return self._send(200, state)
         if self.path.startswith("/dots"):
             mask = device_mask()
@@ -529,6 +705,7 @@ def main() -> None:
         sys.stderr = logf          # type: ignore[assignment]
 
     log(f"statusd 启动  bind={BIND[0]}:{BIND[1]}  clock={CLOCK}:{CLOCK_PORT}  fallback={CLOCK_FALLBACK}")
+    log(f"MCode 侧槽位：{MCODE_SLOTS}")
     load_desired()
 
     # 绑定并开始服务（构造函数就完成 listen，serve_forever 立刻开始收请求），
