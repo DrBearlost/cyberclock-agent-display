@@ -60,33 +60,29 @@ def log(msg: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
 
-def clock_hosts():
-    """设备地址列表：先用 CLOCK_HOST（一般是 mDNS 名），再按 CLOCK_FALLBACK 依次兜底。"""
-    hosts = [os.environ.get("CLOCK_HOST", "192.168.1.98")]
-    for extra in os.environ.get("CLOCK_FALLBACK", "").split(","):
-        extra = extra.strip()
-        if extra and extra not in hosts:
-            hosts.append(extra)
-    return hosts
+# 设备访问一律走中继（statusd）：它是唯一直接碰设备的进程，
+# 负责地址兜底、自动扫描和对账自愈；这里不再自己连设备，避免和它抢 ESP 的单连接。
 
 
-_CLOCK_HOST_CACHE = {"host": None}
+def statusd_get(path: str, timeout: float = 5.0):
+    """向中继要数据（点阵等）。中继不可用时返回 None，调用方自行降级。"""
+    try:
+        with urllib.request.urlopen(f"{STATUS}{path}", timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception:
+        return None
 
 
-def clock_get(path: str, timeout: float = 5.0):
-    """依次尝试各个地址；成功的那个会被记住，后续调用直接走它。"""
-    hosts = clock_hosts()
-    cached = _CLOCK_HOST_CACHE.get("host")
-    if cached and cached in hosts:
-        hosts = [cached] + [h for h in hosts if h != cached]
-    for host in hosts:
-        try:
-            with urllib.request.urlopen(f"http://{host}{path}", timeout=timeout) as r:
-                _CLOCK_HOST_CACHE["host"] = host
-                return r.read().decode("utf-8", "replace")
-        except Exception:
-            continue
-    return None
+def statusd_post(payload: dict, timeout: float = 5.0):
+    """向中继发事件 / 熄灯请求。中继不可用时返回 None。"""
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(f"{STATUS}/event", data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception:
+        return None
 
 
 def push_event(kind: str, slot: int, text: str = "") -> bool:
@@ -104,8 +100,9 @@ def push_event(kind: str, slot: int, text: str = "") -> bool:
 
 
 def clear_slot(slot: int, retries: int = 3) -> bool:
+    """熄掉某一颗点。走中继（statusd 是唯一直接碰设备的进程），它那边会记账。"""
     for i in range(retries):
-        if clock_get(f"/ack?idx={slot}") is not None:
+        if statusd_post({"kind": "idle", "slot": slot}) is not None:
             log(f"ack        slot={slot}")
             return True
         time.sleep(0.5 * (i + 1))
@@ -242,8 +239,8 @@ def frontmost_session_title():
 
 
 def device_dots():
-    """读设备 /status 里的点阵位图（如 "11000000"），拿不到返回 None。"""
-    raw = clock_get("/status")
+    """读设备实际点阵（如 "11000000"），经中继拿；拿不到返回 None。"""
+    raw = statusd_get("/dots")
     if not raw:
         return None
     try:
@@ -295,416 +292,7 @@ ACTIVE_EVENTS = {
     "agent/inbox/spliced", "llm/retry",
 }
 STALE_ACT = 150.0      # 没有 turn/end 收尾时，动作超过这么久就不再算"在干"
-TURN_GRACE = 0.0   # 不再需要观察期（turn/end 每轮只发一次）      # turn/end 之后这么久没新动作 = 这一轮真结束了（模型思考有时间差）
-# 硬信号：还有未收尾的后台任务 / 未返回的工具调用，就一定是在跑
-OPEN_JOB_TTL = 600.0   # 单个任务挂超过 30 分钟视为丢失，强制丢弃
-DONE_WINDOW = 300.0    # 绿点保持 5 分钟
-
-
-def _ev_time(ev: dict) -> float:
-    t = ev.get("time")
-    if isinstance(t, (int, float)) and t > 0:
-        return t / 1000.0 if t > 1e12 else float(t)
-    return time.time()
-
-
-def apply_event(st: dict, ev: dict) -> None:
-    etype = ev.get("type") or ""
-    data = ev.get("data") or {}
-    now = _ev_time(ev)          # 用事件自己的时间，重放历史时才不会把旧事件当成"刚刚"
-
-    if etype in ACTIVE_EVENTS:
-        st["last_act"] = now
-
-    # 标题（用于和窗口标题比对，判断"你正在看哪个会话"）
-    t = data.get("title")
-    if isinstance(t, str) and t.strip():
-        st["title"] = t.strip()
-
-    # 按 ID 记账：未收尾的任务 / 未返回的工具调用（避免计数器漂移）
-    if etype == "job/registered":
-        jid = data.get("jobId") or data.get("label") or "?"
-        st.setdefault("jobs_open", {})[str(jid)] = now
-    elif etype == "job/settled":
-        jid = data.get("jobId") or data.get("label") or "?"
-        st.setdefault("jobs_open", {}).pop(str(jid), None)
-    elif etype == "tool/call":
-        cid = data.get("callId")
-        if cid:
-            st.setdefault("calls_open", {})[str(cid)] = now
-    elif etype == "tool/result":
-        cid = None
-        msg = data.get("message") or {}
-        src = msg.get("source") if isinstance(msg, dict) else None
-        if isinstance(src, dict):
-            cid = src.get("callId") or src.get("subCallId")
-        calls = st.setdefault("calls_open", {})
-        if cid and str(cid) in calls:
-            calls.pop(str(cid), None)
-        elif calls:                       # 拿不到 ID 就弹掉最早的一个
-            calls.pop(next(iter(calls)), None)
-    if etype == "tool/call" and str(data.get("name") or "") == "ask_user_question":
-        st["question"] = True
-        st["q_call"] = data.get("callId")
-        st["last_act"] = now
-    if etype == "turn/start":
-        st["turn_open"] = True
-        st["seen"] = False
-    if etype == "turn/end":
-        st["turn_open"] = False
-
-    if etype in ("turn/start", "tool/call", "assistant/message"):
-        st["seen"] = False        # 有新动作 → 重新需要提醒
-    if etype == "turn/end":
-        st["last_end"] = now
-    # 提问一旦被回答，DSH 会继续跑：之后的 tool/result、user/message、assistant/message
-    # 或 agent/inbox/spliced（界面里点选答案后，答案是通过收件箱塞回去的）
-    # 都意味着"卡住的提问已经解除"（PTC 通道的 callId 与 subCallId 不一致，
-    # 所以不按 ID 匹配，改为"后续事件即解除"，更稳）
-    if st.get("question") and etype in ("tool/result", "user/message", "assistant/message",
-                                        "agent/inbox/spliced"):
-        st["question"] = False
-        st["q_call"] = None
-    if etype == "user/message":
-        st["question"] = False      # 用户回话了 → 该会话视为已查看
-        st["q_call"] = None
-        st["last_end"] = 0.0
-    st["last_time"] = now
-
-
-def compute_state(st: dict) -> str:
-    """与 DSH 边栏对齐：
-       1. 挂着提问                      → 橙点（选了/答了就消失）
-       2. turn 进行中（start 未 end）    → 红点（= 边栏"进行中"）
-       3. 这一轮结束了但你没看过        → 绿点
-       4. 其它                          → 熄灭
-    """
-    now = time.time()
-    if st.get("question"):
-        return "question"
-
-    act = st.get("last_act", 0.0)
-    end = st.get("last_end", 0.0)
-
-    if HIDE_WORKING:
-        # 安静模式：只关心"等你"和"完成待看"
-        if end and end >= act:
-            return "done" if now - end < DONE_WINDOW else ""
-        return ""
-
-    if st.get("turn_open"):
-        # 安全阀：一轮挂了超过 10 分钟没有动静，视为异常结束
-        if now - act > 600:
-            st["turn_open"] = False
-        else:
-            return "working"
-
-    if end and end >= act:
-        return "done" if now - end < DONE_WINDOW else ""
-
-    if act > end and now - act < STALE_ACT:
-        return "working"
-
-    if st.get("jobs_open") or st.get("calls_open"):
-        if now - act < STALE_ACT:
-            return "working"
-
-    return ""
-
-
-def title_of(path: str) -> str:
-    """从会话日志里取最后一个 session/title（启动时补一次，之后靠事件更新）。"""
-    try:
-        out = subprocess.run([ZSTD, "-dc", path], capture_output=True, timeout=20)
-    except Exception:
-        return ""
-    title = ""
-    for ln in out.stdout.decode("utf-8", "replace").splitlines():
-        if '"session/title"' not in ln:
-            continue
-        try:
-            ev = json.loads(ln)
-        except Exception:
-            continue
-        t = (ev.get("data") or {}).get("title")
-        if isinstance(t, str) and t.strip():
-            title = t.strip()
-    return title
-
-
-def frontmost_session_title():
-    """读 DSH 窗口标题（形如 "CyberClock — DeepSeek Harness"），拿到当前打开的会话名。"""
-    try:
-        out = subprocess.run(
-            ["osascript", "-e",
-             'tell application "System Events" to tell process "DeepSeek Harness" to get name of window 1'],
-            capture_output=True, timeout=3)
-    except Exception:
-        return None
-    if out.returncode != 0:
-        return None
-    raw = out.stdout.decode("utf-8", "replace").strip()
-    for sep in (" \u2014 ", " - ", " — "):
-        if sep in raw:
-            return raw.split(sep)[0].strip()
-    return raw or None
-
-
-def device_dots():
-    """读设备 /status 里的点阵位图（如 "11000000"），拿不到返回 None。"""
-    raw = clock_get("/status")
-    if not raw:
-        return None
-    try:
-        m = json.loads(raw).get("dots", "")
-    except Exception:
-        return None
-    if not isinstance(m, str) or len(m) < MAX_SLOTS:
-        return None
-    return [c == "1" for c in m[:MAX_SLOTS]]
-
-
-def session_id_of(path: str) -> str:
-    return os.path.basename(os.path.dirname(path))
-
-
-def list_files() -> list[str]:
-    now = time.time()
-    out = []
-    for root, _dirs, files in os.walk(SESSIONS):
-        if "session.v4.jsonl.zstd" not in files:
-            continue
-        p = os.path.join(root, "session.v4.jsonl.zstd")
-        try:
-            if now - os.path.getmtime(p) <= RECENT_S:
-                out.append(p)
-        except OSError:
-            continue
-    return out
-
-
-def read_tail(path: str) -> list[dict]:
-    try:
-        out = subprocess.run([ZSTD, "-dc", path], capture_output=True, timeout=20)
-    except Exception:
-        return []
-    evs = []
-    for ln in out.stdout.decode("utf-8", "replace").splitlines()[-TAIL_LINES:]:
-        try:
-            evs.append(json.loads(ln))
-        except Exception:
-            continue
-    return evs
-
-
-# 这些事件说明 agent 还在动
-ACTIVE_EVENTS = {
-    "turn/start", "step/start", "step/end", "tool/call", "tool/result",
-    "assistant/message", "assistant/attempt", "job/registered", "job/settled",
-    "agent/inbox/spliced", "llm/retry",
-}
-STALE_ACT = 150.0      # 没有 turn/end 收尾时，动作超过这么久就不再算"在干"
-TURN_GRACE = 0.0   # 不再需要观察期（turn/end 每轮只发一次）      # turn/end 之后这么久没新动作 = 这一轮真结束了（模型思考有时间差）
-# 硬信号：还有未收尾的后台任务 / 未返回的工具调用，就一定是在跑
-OPEN_JOB_TTL = 600.0   # 单个任务挂超过 30 分钟视为丢失，强制丢弃
-DONE_WINDOW = 300.0    # 绿点保持 5 分钟
-
-
-def _ev_time(ev: dict) -> float:
-    t = ev.get("time")
-    if isinstance(t, (int, float)) and t > 0:
-        return t / 1000.0 if t > 1e12 else float(t)
-    return time.time()
-
-
-def apply_event(st: dict, ev: dict) -> None:
-    etype = ev.get("type") or ""
-    data = ev.get("data") or {}
-    now = _ev_time(ev)          # 用事件自己的时间，重放历史时才不会把旧事件当成"刚刚"
-
-    if etype in ACTIVE_EVENTS:
-        st["last_act"] = now
-
-    # 标题（用于和窗口标题比对，判断"你正在看哪个会话"）
-    t = data.get("title")
-    if isinstance(t, str) and t.strip():
-        st["title"] = t.strip()
-
-    # 按 ID 记账：未收尾的任务 / 未返回的工具调用（避免计数器漂移）
-    if etype == "job/registered":
-        jid = data.get("jobId") or data.get("label") or "?"
-        st.setdefault("jobs_open", {})[str(jid)] = now
-    elif etype == "job/settled":
-        jid = data.get("jobId") or data.get("label") or "?"
-        st.setdefault("jobs_open", {}).pop(str(jid), None)
-    elif etype == "tool/call":
-        cid = data.get("callId")
-        if cid:
-            st.setdefault("calls_open", {})[str(cid)] = now
-    elif etype == "tool/result":
-        cid = None
-        msg = data.get("message") or {}
-        src = msg.get("source") if isinstance(msg, dict) else None
-        if isinstance(src, dict):
-            cid = src.get("callId") or src.get("subCallId")
-        calls = st.setdefault("calls_open", {})
-        if cid and str(cid) in calls:
-            calls.pop(str(cid), None)
-        elif calls:                       # 拿不到 ID 就弹掉最早的一个
-            calls.pop(next(iter(calls)), None)
-    if etype == "tool/call" and str(data.get("name") or "") == "ask_user_question":
-        st["question"] = True
-        st["q_call"] = data.get("callId")
-        st["last_act"] = now
-    if etype == "turn/start":
-        st["turn_open"] = True
-        st["seen"] = False
-    if etype == "turn/end":
-        st["turn_open"] = False
-
-    if etype in ("turn/start", "tool/call", "assistant/message"):
-        st["seen"] = False        # 有新动作 → 重新需要提醒
-    if etype == "turn/end":
-        st["last_end"] = now
-    # 提问一旦被回答，DSH 会继续跑：之后的 tool/result、user/message、assistant/message
-    # 或 agent/inbox/spliced（界面里点选答案后，答案是通过收件箱塞回去的）
-    # 都意味着"卡住的提问已经解除"（PTC 通道的 callId 与 subCallId 不一致，
-    # 所以不按 ID 匹配，改为"后续事件即解除"，更稳）
-    if st.get("question") and etype in ("tool/result", "user/message", "assistant/message",
-                                        "agent/inbox/spliced"):
-        st["question"] = False
-        st["q_call"] = None
-    if etype == "user/message":
-        st["question"] = False      # 用户回话了 → 该会话视为已查看
-        st["q_call"] = None
-        st["last_end"] = 0.0
-    st["last_time"] = now
-
-
-def compute_state(st: dict) -> str:
-    """判定顺序（与 DSH 边栏的未读语义对齐）：
-       1. 挂着提问                      → 橙点
-       2. turn/end 之后没有新动作        → 绿点（立即可见，不再等观察期）
-       3. 结束之后又有动作 / 有未收尾任务 → 红点
-       4. 其它                          → 熄灭
-    """
-    now = time.time()
-    if st.get("question"):
-        return "question"
-
-    act = st.get("last_act", 0.0)
-    end = st.get("last_end", 0.0)
-
-    # 这一轮真的结束了（且之后没有新动作）→ 立刻绿，和边栏一样及时
-    if end and end >= act:
-        return "done" if now - end < DONE_WINDOW else ""
-
-    # 结束之后还有动作，或仍有未收尾的任务/调用（且最近还在动）→ 红
-    if act > end:
-        if now - act < STALE_ACT:
-            return "working"
-        return "done" if now - act < DONE_WINDOW else ""
-
-    if st.get("jobs_open") or st.get("calls_open"):
-        if now - act < STALE_ACT:
-            return "working"
-
-    return ""
-
-
-def title_of(path: str) -> str:
-    """从会话日志里取最后一个 session/title（启动时补一次，之后靠事件更新）。"""
-    try:
-        out = subprocess.run([ZSTD, "-dc", path], capture_output=True, timeout=20)
-    except Exception:
-        return ""
-    title = ""
-    for ln in out.stdout.decode("utf-8", "replace").splitlines():
-        if '"session/title"' not in ln:
-            continue
-        try:
-            ev = json.loads(ln)
-        except Exception:
-            continue
-        t = (ev.get("data") or {}).get("title")
-        if isinstance(t, str) and t.strip():
-            title = t.strip()
-    return title
-
-
-def frontmost_session_title():
-    """读 DSH 窗口标题（形如 "CyberClock — DeepSeek Harness"），拿到当前打开的会话名。"""
-    try:
-        out = subprocess.run(
-            ["osascript", "-e",
-             'tell application "System Events" to tell process "DeepSeek Harness" to get name of window 1'],
-            capture_output=True, timeout=3)
-    except Exception:
-        return None
-    if out.returncode != 0:
-        return None
-    raw = out.stdout.decode("utf-8", "replace").strip()
-    for sep in (" \u2014 ", " - ", " — "):
-        if sep in raw:
-            return raw.split(sep)[0].strip()
-    return raw or None
-
-
-def device_dots():
-    """读设备 /status 里的点阵位图（如 "11000000"），拿不到返回 None。"""
-    raw = clock_get("/status")
-    if not raw:
-        return None
-    try:
-        m = json.loads(raw).get("dots", "")
-    except Exception:
-        return None
-    if not isinstance(m, str) or len(m) < MAX_SLOTS:
-        return None
-    return [c == "1" for c in m[:MAX_SLOTS]]
-
-
-def session_id_of(path: str) -> str:
-    return os.path.basename(os.path.dirname(path))
-
-
-def list_files() -> list[str]:
-    now = time.time()
-    out = []
-    for root, _dirs, files in os.walk(SESSIONS):
-        if "session.v4.jsonl.zstd" not in files:
-            continue
-        p = os.path.join(root, "session.v4.jsonl.zstd")
-        try:
-            if now - os.path.getmtime(p) <= RECENT_S:
-                out.append(p)
-        except OSError:
-            continue
-    return out
-
-
-def read_tail(path: str) -> list[dict]:
-    try:
-        out = subprocess.run([ZSTD, "-dc", path], capture_output=True, timeout=20)
-    except Exception:
-        return []
-    evs = []
-    for ln in out.stdout.decode("utf-8", "replace").splitlines()[-TAIL_LINES:]:
-        try:
-            evs.append(json.loads(ln))
-        except Exception:
-            continue
-    return evs
-
-
-# 这些事件说明 agent 还在动
-ACTIVE_EVENTS = {
-    "turn/start", "step/start", "step/end", "tool/call", "tool/result",
-    "assistant/message", "assistant/attempt", "job/registered", "job/settled",
-    "agent/inbox/spliced", "llm/retry",
-}
-STALE_ACT = 150.0      # 没有 turn/end 收尾时，动作超过这么久就不再算"在干"
-TURN_GRACE = 0.0   # 不再需要观察期（turn/end 每轮只发一次）      # turn/end 之后这么久没新动作 = 这一轮真结束了（模型思考有时间差）
+TURN_GRACE = 0.0   # turn/end 之后的观察期（秒）；0 = 立刻判绿（实测 turn/end 每轮只发一次）
 # 硬信号：还有未收尾的后台任务 / 未返回的工具调用，就一定是在跑
 OPEN_JOB_TTL = 600.0   # 单个任务挂超过 30 分钟视为丢失，强制丢弃
 DONE_WINDOW = 300.0    # 绿点保持 5 分钟
@@ -784,9 +372,9 @@ def apply_event(st: dict, ev: dict) -> None:
 def compute_state(st: dict) -> str:
     """判定顺序：
        1. 挂着提问 → 橙点（最高优先级）
-       2. turn/end 之后又出现动作 → 还在干（红）
-       3. turn/end 之后安静不到 6 秒 → 仍在干（红，吸收"每个工具调用后的假 end"）
-       4. turn/end 之后安静超过 6 秒 → 这一轮真结束（绿，保持 5 分钟）
+       2. 还有未收尾的任务/调用、且最近确实在动 → 还在干（红）
+       3. turn/end 之后又出现动作 → 还在干（红）
+       4. turn/end 之后安静下来 → 这一轮真结束（绿，保持 5 分钟）
        5. 其它 → 熄灭
     """
     now = time.time()
@@ -811,7 +399,7 @@ def compute_state(st: dict) -> str:
         # 但必须有时间上限：某些会话最后一条是 job/* 之类，没有 turn/end 收尾，
         # 不设上限就会永远亮红点（实测踩过）
         return "working" if now - act < STALE_ACT else "done" if now - act < DONE_WINDOW else ""
-    if end and now - end < TURN_GRACE:  # 刚结束，给它 6 秒看看还会不会继续
+    if end and now - end < TURN_GRACE:  # 刚结束（TURN_GRACE=0 表示立刻判绿）
         return "working"
     if end and now - end < DONE_WINDOW:
         return "done"

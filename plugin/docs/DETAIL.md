@@ -15,8 +15,13 @@ POST http://127.0.0.1:7878/event
 { "kind": "approval" | "question", "text": "<tool name>" }
 ```
 
-The relay (`statusd.py`, part of the `agent-clock` workspace project) maps the event to
-`GET http://<clock-ip>/dot?color=FF8000&speed=4&blink=1&idx=0`.
+The relay (`statusd.py`, part of the `agent-clock` workspace project) records the event and
+returns immediately; a reconcile thread then drives the device with
+`GET http://<clock-ip>/dot?color=FF8000&speed=4&blink=1&idx=0`, and re-checks every 2 s, so a
+device reboot or a dropped push heals by itself.
+
+The relay also locates the device on its own (mDNS name → configured fallback → LAN scan),
+so a DHCP address change needs no manual edit.
 
 ## Limitations
 

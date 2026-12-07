@@ -12,11 +12,40 @@ fi
 export CLOCK_HOST
 D=$HOME/.dsh/agent-clock
 cd "$D/bin" || exit 1
+
+alive() {
+  [ -n "$1" ] && kill -0 "$1" 2>/dev/null
+}
+
+start_statusd() {
+  "$P" statusd.py --daemon & echo $! > "$D/statusd.pid"
+}
+
+start_watch() {
+  "$P" watch_sessions.py --daemon & echo $! > "$D/watch.pid"
+}
+
+# 清掉上一轮的残留进程
 for f in "$D"/*.pid; do
   [ -f "$f" ] && { kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; }
 done
 sleep 1
-$P statusd.py --daemon & echo $! > "$D/statusd.pid"
+start_statusd
 sleep 1
-$P watch_sessions.py --daemon & echo $! > "$D/watch.pid"
-wait
+start_watch
+
+# 守护：launchd 的 KeepAlive 只管 run.sh 本身，statusd / watcher 崩了没人管。
+# 这里每 5 秒查一次，掉了就拉起来 —— "用久了自己不亮"不用手动救。
+while true; do
+  sleep 5
+  SPID=$(cat "$D/statusd.pid" 2>/dev/null)
+  WPID=$(cat "$D/watch.pid" 2>/dev/null)
+  if ! alive "$SPID"; then
+    echo "$(date "+%H:%M:%S") statusd 掉了，重新拉起" >> "$D/run.log"
+    start_statusd
+  fi
+  if ! alive "$WPID"; then
+    echo "$(date "+%H:%M:%S") watcher 掉了，重新拉起" >> "$D/run.log"
+    start_watch
+  fi
+done

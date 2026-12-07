@@ -189,7 +189,35 @@ CLOCK_FALLBACK=192.168.1.72        # 兜底：可以写多个，逗号分隔
 ```
 
 设备 DHCP 换了地址时，先改这里的 `CLOCK_FALLBACK`；`CLOCK_HOST` 的 mDNS 解析不到时，
-中继和 watcher 都会自动退到 fallback 上（watcher 还会记住能通的那个地址）。
+中继会依次退到 fallback 上，都不通就自己扫本机 LAN 找设备（认领 `/status` 里带 `dots` 的那台），找到后缓存下来。
+
+> **架构（设备只有 statusd 碰）**
+>
+> `statusd` 是**唯一直接访问设备**的进程，职责有三块：
+>
+> 1. **中继** —— 把事件映射成状态点。事件接口**只记期望状态、立即返回**，
+>    点灯交给对账线程：设备忙或掉线时不会把发送方拖到超时，事件也就不会丢；
+> 2. **自愈对账** —— 每 2 秒读一次设备实际点阵，和"应该亮的"逐槽比对，不一致就补推。
+>    设备重启、WiFi 抖动、某次推送失败，都能自己恢复，不用等下一次事件；
+> 3. **找设备** —— 连不上就扫本机 LAN，并把找到的地址缓存住；
+> 4. **状态落盘** —— "应该亮什么"写在 `~/.dsh/agent-clock/state.json`，
+>    中继自己重启（launchd 拉起、系统更新、崩溃）后能接着上一轮继续亮，不会因为重启而灭灯；
+> 5. **崩溃自恢复** —— launchd 的 KeepAlive 只管 `run.sh` 本身，
+>    `run.sh` 每 5 秒检查一次 statusd / watcher，掉了就重新拉起来。
+>
+> `watch_sessions.py`（DSH 侧）和 `mcode/` 插件（MCode 侧）都只跟 `statusd` 说话，不再自己连设备。
+> 这顺带解决了一个老毛病：ESP8266 的 HTTP 服务是单连接的，watcher 每秒轮询 + 中继推送同时抢它，
+> 会出现 `Connection refused` 把灯搞灭；现在只有中继一个客户端。
+
+**想确认这套东西还活着？跑一下自检（不碰真灯）**
+
+```bash
+python3 host/selftest_statusd.py
+```
+
+它拉起一个假设备 + 一个临时中继（都在 127.0.0.1 的临时端口上），把整条链路跑一遍：
+事件立即返回 → 2 秒内点亮 → **设备"重启"后自动补亮** → idle 熄灭 → 过期事件不亮 →
+无 session 的事件不受 TTL 影响 → 期望状态确实落盘。全绿才算通过。
 
 ### 6.（可选）接 DSH 的审批事件
 
@@ -328,7 +356,12 @@ curl "http://$CLOCK/ack"                              # 全灭
 | **灯突然全灭，中继日志一片 `dot FAILED`** | 设备 DHCP 换了地址（`192.168.1.98` → `192.168.1.72`），中继还拿着老地址 | `~/.dsh/agent-clock/env` 里改 `CLOCK_FALLBACK`；`cyberclock.local` 也要能解析（`python3 -c "import socket;print(socket.gethostbyname('cyberclock.local'))"`） |
 | 改了 `env` 里的地址却不生效 | `run.sh` 只 `export` 了 `CLOCK_HOST`，`CLOCK_FALLBACK` 没进子进程 | `run.sh` 用 `set -a` 把 env 里的变量全部导出 |
 | 换了个 WiFi 后连不上灯 | 电脑不在灯所在的网段（灯只连 `DrBearlost`），且 FlClash 的 TUN 会把 `192.168.x` 吞进隧道 | 切回 `DrBearlost`；代理里给 `192.168.0.0/16` 加直连/排除路由 |
-| 设备改了 IP，watcher 也不认新地址 | watcher 只用 `CLOCK_HOST`，没有 fallback | watcher 也会按 `CLOCK_FALLBACK` 依次兜底，并记住能通的那个地址 |
+| 设备改了 IP，watcher 也不认新地址 | watcher 只用 `CLOCK_HOST`，没有 fallback | 现在只有 statusd 碰设备：它按 `CLOCK_HOST` → `CLOCK_FALLBACK` → 扫 LAN 依次尝试并缓存 |
+| **灯突然全灭，之后自己也不亮** | 设备重启 / WiFi 抖动后没人补推（纯事件驱动，只在有事件时点灯） | 中继每 2 秒跟设备对账，不一致就补推；MCode 侧同样受益 |
+| **偶尔 `Connection refused`，灯随机灭** | ESP8266 的 HTTP 服务是单连接的，watcher 轮询和中继推送同时抢它 | 只留 statusd 一个客户端；watcher 和插件都走中继 |
+| **watcher 报 `event 失败 … timed out`，状态点不更新** | 中继收到事件后同步等设备推送，设备忙时请求超时，事件直接丢了 | 中继改成"事件只记期望状态、点灯交给对账线程"，事件接口立即返回 |
+| **重启中继后灯全灭** | 期望状态只在内存里，重启后对账把现有点当成"多余的"清掉 | 期望状态落盘到 `~/.dsh/agent-clock/state.json`，启动时恢复 |
+| `slot=0` 的事件把 8 颗点全清了 | 用真值判断，把 0 当成"没传槽位" | 改成按槽位精确删除（`_desired.pop(slot, None)`），statusd v2 已修 |
 
 ---
 
@@ -340,9 +373,11 @@ curl "http://$CLOCK/ack"                              # 全灭
 │   ├── platformio.ini
 │   └── src/main.cpp          时钟 + 状态点 + HTTP API + 配网
 ├── host/                     电脑侧服务
-│   ├── statusd.py            状态中继（127.0.0.1:7878）
+│   ├── statusd.py            状态中继（127.0.0.1:7878，唯一直接碰设备的进程：
+│   │                         中继 + 自愈对账 + 自动找设备 + 状态落盘）
 │   ├── watch_sessions.py     多会话监听 → 槽位
-│   ├── run.sh                一起拉起
+│   ├── selftest_statusd.py   回归自检（假设备，不碰真灯）
+│   ├── run.sh                一起拉起 + 守护（掉了自动重拉）
 │   └── com.mike.agent-clock.plist   LaunchAgent 模板
 ├── plugin/                   DSH 插件（Host + Client 两半，可选）
 ├── mcode/                    MCode 插件（Hook 事件 → 状态点，每个会话一颗）

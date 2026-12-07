@@ -1,6 +1,6 @@
-# MCode 桌面状态灯桥接（MiniMax Code 插件）
+# 桌面状态灯桥接（desk-status-light-bridge）
 
-把 **MiniMax Code（MCode）** 里的会话状态映射到这块屏的状态点上，行为与 DSH 侧对齐：
+把 MCode 的会话状态映射到桌面状态灯（8×32 LED 点阵）上预留给 MCode 的 4 颗点（第 5–8 颗），行为对齐 DSH 的 `agent-clock`：
 
 | 灯 | 含义 | 触发 |
 | --- | --- | --- |
@@ -9,48 +9,40 @@
 | 绿（常亮） | 任务结束，等你查看 | `Stop` |
 | 熄灭 | 已查看或会话结束 | `SessionStart(source=resume)`、`SessionEnd`、或该会话再次有动作 |
 
-它是本仓库 `plugin/`（DSH 插件）的移植版：DSH 版订阅 DSH 的运行时事件，MCode 没有对应的事件总线，
-所以这里改用 MCode 的 **Hook 事件** 把整条状态机重建了一遍，脚本仍然只做旁路观察——不写 stdout、恒以 0 退出，
-不会放行、拒绝或改写任何审批与工具调用。
+适配自本机 DSH 插件 `@local/agent-clock-bridge` 1.0.0。DSH 版订阅 DSH 运行时事件，状态机在 `watch_sessions.py` 里；
+MCode 没有对应的事件总线，所以这里用 Hook 事件把整条状态机重建了一遍。
 
-## 安装
+脚本只做旁路观察：不写 stdout、恒以 0 退出，不会放行、拒绝或改写任何审批与工具调用。
 
-把整个目录放进 MCode 的本地插件目录即可（目录名 = 插件名）：
+## 多会话
 
-```bash
-cp -R mcode ~/.minimax/plugins/desk-status-light-bridge
-```
+每个 MCode 会话占一颗点，槽位固定不乱跳；4 颗点不够时按 **橙 > 绿 > 红** 保留最需要你注意的会话，被挤掉的会话不亮灯。
 
-MCode 会自动扫描并默认启用。插件详情页在 `插件管理 → 桌面状态灯桥接`。
+## 配置（环境变量）
 
-## 槽位
-
-MCode 用第 5–8 颗点（slot 4–7），DSH 侧保留 0–3：
-
-- 每个 MCode 会话占一颗点，槽位固定不乱跳；
-- 点不够时按 **橙 > 绿 > 红** 保留最需要你注意的会话，被挤掉的会话不亮灯；
-- 可用环境变量 `STATUS_LIGHT_SLOTS` 改（逗号分隔，默认 `4,5,6,7`）。
-
-DSH 侧的 `host/watch_sessions.py` 已经把预留槽位写死了（见文件里的 `RESERVED_SLOTS`），
-对账和启动清理都会跳过它们，否则 MCode 的点会被 watcher 当成"多出来的亮点"清掉。
-
-## 其它环境变量
-
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `STATUS_LIGHT_URL` | `http://127.0.0.1:7878` | 中继地址 |
-| `STATUS_LIGHT_SLOTS` | `4,5,6,7` | 用哪几颗点 |
-| `STATUS_LIGHT_WORKING_TTL` | `600` | 红灯最长保持秒数（每次有动作会续上） |
-| `STATUS_LIGHT_DONE_TTL` | `300` | 绿灯最长保持秒数（与 DSH 的 5 分钟一致） |
+- `STATUS_LIGHT_URL`：中继地址，默认 `http://127.0.0.1:7878`
+- `STATUS_LIGHT_SLOTS`：用哪几颗点，逗号分隔，默认 `4,5,6,7`（只给一颗时也可以用 `STATUS_LIGHT_SLOT`）
+- `STATUS_LIGHT_WORKING_TTL`：红灯最长保持秒数，默认 `600`（每次有动作会续上）
+- `STATUS_LIGHT_DONE_TTL`：绿灯最长保持秒数，默认 `300`（与 DSH 的 5 分钟一致）
 
 状态写在 `${PLUGIN_DATA}/pending.json`；橙 / 红每 30 秒补推一次，防止设备重启或漏推。
 
+事件发给中继时带上 `session` 与 `at`：中继据此判断状态是否过期，并在设备掉线、重启、
+IP 变化时**自动重新点亮**，不用等下一次 Hook 事件——设备相关的收尾都由中继负责。
+
+## 与 DSH 状态灯共存
+
+DSH 的 `watch_sessions.py` 会每轮把"不在它名单里的亮点"熄灭，所以 MCode 用的点已在 watcher 里预留出来：
+
+- `~/.dsh/agent-clock/bin/watch_sessions.py`（运行副本）与 `~/Documents/deepseek-harness/default-workspace/agent-clock/watch_sessions.py`（源文件）已同步修改；
+- 改动：新增 `RESERVED_SLOTS`（默认 `4,5,6,7`，可用同名环境变量覆盖），DSH 最多使用 `DSH_SLOTS` 颗点，对账与启动清理都跳过预留槽位；
+- 备份：同目录 `*.bak-20261206`；把 `RESERVED_SLOTS` 设为空（`RESERVED_SLOTS=` 启动）并重启 `com.mike.agent-clock` 即可恢复原行为。
+
 ## 已知限制
 
-- **"看过就灭"只能近似**：MCode 的 Hook 在侧边栏切换会话时不触发，所以插件只在"你回到该会话并继续"
-  或"恢复会话"时熄绿灯，否则绿灯按 `STATUS_LIGHT_DONE_TTL`（默认 5 分钟）自己熄灭。
-  DSH 那边是靠 watcher 读窗口标题判断"你正看着哪个会话"，MCode 侧要同款效果得另写一个常驻进程。
-- 审批 / 提问的橙点不会自己过期：会话被弃用时，橙点会一直亮到别的 MCode 事件发生。
+- **"看过就灭"只能近似**：MCode 的 Hook 在侧边栏切换会话时不触发，所以插件只在"你回到这个会话并继续（`UserPromptSubmit`）"或"恢复会话（`SessionStart source=resume`）"时熄绿灯；否则绿灯按 `STATUS_LIGHT_DONE_TTL`（默认 5 分钟）自己熄灭。
+- 审批 / 提问的橙点不会自己过期：会话在等你的时候被弃用，橙点会一直亮到别的 MCode 事件发生。
 - 回合被取消时不会触发 `Stop`，红灯最多再亮 `STATUS_LIGHT_WORKING_TTL`。
+- `wrap_up` 结尾的选项卡不算提问，不点亮。
 - Hook 在会话启动时激活：插件是在会话中途安装的话，新会话里才会生效。
 - 会话处于"绕过权限"模式时不会产生 `PermissionRequest`，也就没有审批橙点。

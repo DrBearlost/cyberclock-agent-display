@@ -101,7 +101,15 @@ function post(kind, text, dur, slot) {
       resolve(false);
       return;
     }
-    const body = JSON.stringify({ kind: kind, text: text || '', slot: slot, dur: dur });
+    // session / at 一起带上：中继据此判断状态是否过期，并在设备掉线、重启时自动补推
+    const body = JSON.stringify({
+      kind: kind,
+      text: text || '',
+      slot: slot,
+      dur: dur,
+      session: session,
+      at: now
+    });
     const req = request(
       {
         hostname: url.hostname,
@@ -193,18 +201,23 @@ const winners = active.slice(0, SLOTS.length);
 const winnerIds = new Set(winners.map((w) => w.id));
 
 const owner = {};
+// taken：已经被占掉的会话。一个会话只能占一颗点 —— 否则同一个会话
+// 会同时占住好几颗点，别的会话反而一颗都没有。
+const taken = new Set();
 for (const slot of SLOTS) {
   const key = String(slot);
   const info = lit[key];
-  if (info && typeof info.session === 'string' && winnerIds.has(info.session) && !owner[key]) {
+  if (info && typeof info.session === 'string' && winnerIds.has(info.session) && !taken.has(info.session)) {
     owner[key] = info.session;
+    taken.add(info.session);
   }
 }
 for (const w of winners) {
-  if (Object.values(owner).includes(w.id)) continue;
+  if (taken.has(w.id)) continue;
   const free = SLOTS.find((slot) => !(String(slot) in owner));
   if (free === undefined) break;
   owner[String(free)] = w.id;
+  taken.add(w.id);
 }
 
 // 先熄灭不该亮的点，再点亮 / 更新该亮的点
