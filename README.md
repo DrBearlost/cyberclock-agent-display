@@ -186,6 +186,9 @@ CLOCK_HOST=cyberclock.local CLOCK_FALLBACK=192.168.1.98 python3 statusd.py --dae
 # ~/.dsh/agent-clock/env
 CLOCK_HOST=cyberclock.local        # 优先：mDNS 名，IP 变了也不用改
 CLOCK_FALLBACK=192.168.1.72        # 兜底：可以写多个，逗号分隔
+MCODE_SLOTS=4,5,6,7               # MCode 会话用的槽位（第 5–8 颗）
+MCODE_SLOTS_STRICT=1              # 这几颗点只归会话分配：旧版本插件发来的
+                                   # "带槽位、不带会话"事件不再占点（不留幽灵点）
 ```
 
 设备 DHCP 换了地址时，先改这里的 `CLOCK_FALLBACK`；`CLOCK_HOST` 的 mDNS 解析不到时，
