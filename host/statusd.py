@@ -69,9 +69,10 @@ MCODE_SLOTS = sorted({
     if x.strip().lstrip("-").isdigit()
 })
 # STRICT=1：拒绝"带 slot、不带 session"的事件落到 MCode 的几颗点上。
-# 默认关闭 —— 老版本插件还在跑时，拒掉它们的灯会突然全灭；等所有会话都换成
-# 新版插件后，可以打开这个开关彻底断掉旧格式。
-MCODE_SLOTS_STRICT = os.environ.get("MCODE_SLOTS_STRICT", "0") == "1"
+# 默认打开 —— MCode 这几颗点只归会话分配，旧格式事件占上去会留下没人认领的
+# 幽灵点（多亮一颗，而且没人知道那颗是谁的）。
+# 需要临时放行旧格式时，设 MCODE_SLOTS_STRICT=0。
+MCODE_SLOTS_STRICT = os.environ.get("MCODE_SLOTS_STRICT", "1") == "1"
 
 # MCode 插件写的会话表（只读）。MCode 的 hook 派发偶尔会失败
 # （日志里能看到 HOOK_INVALID_INPUT / HOOK_ABORTED），事件一丢灯就少一颗；

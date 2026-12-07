@@ -12,8 +12,12 @@ The plugin POSTs JSON to the local relay:
 
 ```
 POST http://127.0.0.1:7878/event
-{ "kind": "approval" | "question", "text": "<tool name>" }
+{ "kind": "approval" | "question", "text": "<tool name>", "session": "<session id>" }
 ```
+
+With a `session`, the relay treats the event as *session state* and assigns the
+pixel itself (one session → one pixel; priority orange > green > red). Without a
+`session`, the event must carry an explicit `slot` and lands on that pixel.
 
 The relay (`statusd.py`, part of the `agent-clock` workspace project) records the event and
 returns immediately; a reconcile thread then drives the device with
